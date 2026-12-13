@@ -69,3 +69,14 @@ cd ../trilha-da-saude && npx firebase-tools emulators:start --only auth,firestor
 ```
 
 Em outro terminal, nesta pasta: `python3 -m http.server 8000` e abra `http://localhost:8000/?emu=1`.
+
+### Tabelas brutas do relatório
+
+Cada envio também guarda **todas as abas** do Excel do KDP:
+
+- `users/{uid}/kdp/r_AAAA-MM` → `{ "<nome da aba>": { h: [cabeçalhos], d: índice da coluna de data, r: [linhas] } }`
+- `users/{uid}/kdp/r_misc` → abas sem coluna de data (última versão enviada)
+- `users/{uid}/kdp/covers` → capas enviadas manualmente no Catálogo
+- `meta.catalog` → correções de série, volume, idioma e ASIN; `meta.expenses` → despesas e imposto
+
+Veja e exporte as tabelas na aba **Planilhas KDP**.

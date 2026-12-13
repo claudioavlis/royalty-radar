@@ -43,13 +43,12 @@ const Cloud = {
    */
   async save(changes) {
     if (!uid) throw new Error('Sem login');
-    const batch = writeBatch(db);
-    let ops = 0;
+    // Monta a lista de operações e grava em lotes (limites do Firestore: 500 ops / ~10 MiB por lote)
+    const ops = [];
     for (const [k, obj] of Object.entries(changes)) {
       const oldParts = partsCount[k] || 0;
       if (obj === null) {
-        for (let i = 0; i < Math.max(1, oldParts); i++) batch.delete(ref(i ? `${k}~${i}` : k));
-        ops += Math.max(1, oldParts);
+        for (let i = 0; i < Math.max(1, oldParts); i++) ops.push({ del: true, key: i ? `${k}~${i}` : k, size: 1 });
         delete known[k]; delete partsCount[k];
         continue;
       }
@@ -58,18 +57,27 @@ const Cloud = {
       const parts = [];
       for (let i = 0; i < txt.length; i += CHUNK) parts.push(txt.slice(i, i + CHUNK));
       if (!parts.length) parts.push('');
-      batch.set(ref(k), { v: parts[0], n: parts.length, t: serverTimestamp() });
-      for (let i = 1; i < parts.length; i++) batch.set(ref(`${k}~${i}`), { v: parts[i] });
-      for (let i = parts.length; i < oldParts; i++) batch.delete(ref(`${k}~${i}`));
-      ops += Math.max(parts.length, oldParts);
+      ops.push({ key: k, data: { v: parts[0], n: parts.length, t: serverTimestamp() }, size: parts[0].length });
+      for (let i = 1; i < parts.length; i++) ops.push({ key: `${k}~${i}`, data: { v: parts[i] }, size: parts[i].length });
+      for (let i = parts.length; i < oldParts; i++) ops.push({ del: true, key: `${k}~${i}`, size: 1 });
       known[k] = txt; partsCount[k] = parts.length;
     }
-    if (!ops) return;
+    if (!ops.length) return;
     setStatus('syncing');
     try {
-      const p = batch.commit();
+      const batches = [];
+      let cur = null, curOps = 0, curSize = 0;
+      for (const op of ops) {
+        if (!cur || curOps >= 400 || curSize + op.size > 6000000) {
+          cur = writeBatch(db); batches.push(cur); curOps = 0; curSize = 0;
+        }
+        if (op.del) cur.delete(ref(op.key)); else cur.set(ref(op.key), op.data);
+        curOps++; curSize += op.size;
+      }
+      const commits = batches.map((b) => b.commit());
       // Offline: o Firestore guarda no aparelho e envia quando a conexão voltar
-      if (navigator.onLine) await p; else p.catch((e) => console.warn('sync', e));
+      if (navigator.onLine) await Promise.all(commits);
+      else Promise.all(commits).catch((e) => console.warn('sync', e));
       setStatus('synced');
     } catch (e) {
       console.error('Erro ao salvar na nuvem', e);

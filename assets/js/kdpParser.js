@@ -100,6 +100,59 @@
     return n.includes('gratuito') || n.includes('free');
   }
 
+
+  // ── Captura bruta de TODAS as abas do relatório (cada aba vira uma "tabela" guardada) ──
+  const DATE_HEADER_HINTS = ['data dos royalties', 'royalty date', 'data do pedido', 'order date', 'data', 'date', 'mes', 'month', 'periodo', 'period'];
+
+  function cellToPlain(v) {
+    if (v instanceof Date) return v.toISOString().slice(0, 10);
+    if (typeof v === 'number' && !Number.isFinite(v)) return null;
+    return v === undefined ? '' : v;
+  }
+
+  function extractRawSheets(workbook) {
+    const out = [];
+    for (const name of workbook.SheetNames) {
+      const sheet = workbook.Sheets[name];
+      const grid = global.XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '', raw: true, blankrows: false });
+      if (!grid.length) continue;
+      // cabeçalho = primeira linha com 2+ células preenchidas
+      let hIdx = grid.findIndex((r) => r.filter((c) => String(c).trim() !== '').length >= 2);
+      if (hIdx < 0) hIdx = 0;
+      const headers = grid[hIdx].map((h, i) => String(h).trim() || `Coluna ${i + 1}`);
+      const body = grid.slice(hIdx + 1).filter((r) => r.some((c) => String(c).trim() !== ''));
+
+      // coluna de data: a primeira cujo cabeçalho parece data e cujos valores viram data ou mês
+      let dateCol = -1, kind = 'none';
+      const normH = headers.map(normalizeKey);
+      for (const hint of DATE_HEADER_HINTS) {
+        const idx = normH.findIndex((h) => h === hint || h.startsWith(hint + ' ') || h.includes(hint));
+        if (idx < 0) continue;
+        const sample = body.slice(0, 30).map((r) => r[idx]).filter((v) => v !== '');
+        if (!sample.length) continue;
+        const asDate = sample.filter((v) => parseISODate(v)).length;
+        const asMonth = sample.filter((v) => parseSummaryMonthKey(v)).length;
+        if (asDate >= sample.length * 0.6) { dateCol = idx; kind = 'date'; break; }
+        if (asMonth >= sample.length * 0.6) { dateCol = idx; kind = 'month'; break; }
+      }
+
+      const rows = [];
+      for (const r of body) {
+        const cells = headers.map((_, i) => cellToPlain(r[i]));
+        let key = null;
+        if (kind === 'date') {
+          key = parseISODate(r[dateCol]);
+          if (key) cells[dateCol] = key;
+        } else if (kind === 'month') {
+          key = parseSummaryMonthKey(r[dateCol]);
+        }
+        rows.push({ key, cells });
+      }
+      out.push({ name: String(name).trim(), headers, dateCol, kind, rows });
+    }
+    return out;
+  }
+
   KDP.parseWorkbook = function (arrayBuffer, fileName) {
     if (!global.XLSX) {
       throw new Error('Biblioteca SheetJS (XLSX) não carregada.');
@@ -207,6 +260,7 @@
     return {
       fileName: fileName || 'relatorio-kdp.xlsx',
       sheetNames: workbook.SheetNames,
+      rawSheets: extractRawSheets(workbook),
       sales,
       kenp,
       summaryByMonth,

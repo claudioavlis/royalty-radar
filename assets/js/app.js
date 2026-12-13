@@ -171,6 +171,7 @@
     files.sort((a, b) => a.lastModified - b.lastModified);
     let store = state.store;
     const changed = new Set();
+    const changedRaw = new Set();
     const done = [];
     try {
       for (const file of files) {
@@ -181,6 +182,7 @@
         const res = KDP.mergeParsedIntoStore(store, parsed);
         store = res.store;
         res.changedMonths.forEach((m) => changed.add(m));
+        (res.changedRaw || []).forEach((m) => changedRaw.add(m));
         done.push(parsed);
       }
       state.store = store;
@@ -188,6 +190,7 @@
         setBusy('Salvando na sua conta…');
         const changes = { meta: store.meta };
         for (const m of changed) changes[KDP.docKeyForMonth(m)] = store.months[m] || null;
+        for (const m of changedRaw) changes[KDP.docKeyForRaw(m)] = (m === 'misc' ? store.rawMisc : store.raw[m]) || null;
         await cloud().save(changes);
       }
       const newest = done[done.length - 1];
@@ -332,6 +335,39 @@
     renderAuthorsTab();
     renderBooksAndShopsTab();
     renderExpensesTab();
+    renderCatalogTab();
+    renderSheetsTab();
+  }
+
+  function renderCatalogTab() {
+    if (!KDP.renderCatalogTab || state.activeTab !== 'catalog') return;
+    KDP.renderCatalogTab({
+      root: document.getElementById('catalogRoot'),
+      dataset: state.dataset,
+      analysis: state.analysis,
+      catalogMeta: state.store.meta.catalog || {},
+      covers: state.store.covers || {},
+      onMetaChange(key, patch) {
+        const cat = Object.assign({}, state.store.meta.catalog || {});
+        if (patch) cat[key] = patch; else delete cat[key];
+        state.store.meta.catalog = cat;
+        persistMetaSoon();
+        renderCatalogTab();
+      },
+      onCoverChange(key, dataUrl) {
+        const covers = Object.assign({}, state.store.covers || {});
+        if (dataUrl) covers[key] = dataUrl; else delete covers[key];
+        state.store.covers = covers;
+        persist({ covers });
+        renderCatalogTab();
+        showToast(dataUrl ? 'Capa salva.' : 'Voltando à capa da Amazon.');
+      },
+    });
+  }
+
+  function renderSheetsTab() {
+    if (!KDP.renderSheetsTab || state.activeTab !== 'sheets') return;
+    KDP.renderSheetsTab({ root: document.getElementById('sheetsRoot'), store: state.store });
   }
 
   function renderExpensesTab() {
@@ -348,6 +384,15 @@
         if (!canSave()) showToast('Modo local: as despesas não ficam salvas.', true);
       },
     });
+    if (KDP.renderInvoicePanel) {
+      KDP.renderInvoicePanel({
+        root: document.getElementById('invoiceRoot'),
+        dataset: state.dataset,
+        analysis: state.analysis,
+        selectedMonth: state.selectedMonth,
+        toast: showToast,
+      });
+    }
   }
 
   function renderOverviewTab() {
@@ -789,7 +834,7 @@
     state.store = KDP.removeMonthFromStore(state.store, month);
     delete state.fxByMonth[month];
     setBusy('Apagando…');
-    await persist({ [KDP.docKeyForMonth(month)]: null, meta: state.store.meta });
+    await persist({ [KDP.docKeyForMonth(month)]: null, [KDP.docKeyForRaw(month)]: null, meta: state.store.meta });
     setBusy(null);
     applyStoreToView();
     renderStoredDrawer();
@@ -800,6 +845,8 @@
     if (!confirm('Apagar TODOS os relatórios KDP guardados na sua conta? Esta ação não pode ser desfeita.')) return;
     const changes = { meta: null };
     for (const m of Object.keys(state.store.months)) changes[KDP.docKeyForMonth(m)] = null;
+    for (const m of Object.keys(state.store.raw || {})) changes[KDP.docKeyForRaw(m)] = null;
+    changes[KDP.docKeyForRaw('misc')] = null;
     state.store = KDP.emptyStore();
     state.fxByMonth = {};
     loadPrefsFromStore();
@@ -1043,6 +1090,8 @@
         document.querySelectorAll('.tab-pane').forEach((pane) => {
           pane.classList.toggle('hidden', pane.id !== `tab-${tab}`);
         });
+        if (tab === 'catalog' && state.analysis) renderCatalogTab();
+        if (tab === 'sheets') renderSheetsTab();
         if (tab === 'overview' && state.analysis) {
           KDP.renderDailyChart('dailyChart', state.analysis, state.dailyChartMode);
           KDP.renderSourcesDonut('sourcesDonut', state.analysis);

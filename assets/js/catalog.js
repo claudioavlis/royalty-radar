@@ -1,0 +1,398 @@
+(function (global) {
+  'use strict';
+  const KDP = (global.KDPAnalytics = global.KDPAnalytics || {});
+
+  // ═══════════════════════════════════════════════════
+  // Catálogo: livros com capa, agrupados por série, com filtros.
+  // Série, volume e idioma são detectados pelo título e podem ser corrigidos
+  // (meta.catalog). Capas vêm da Amazon pelo ASIN ou de upload (doc "covers").
+  // ═══════════════════════════════════════════════════
+
+  const LANGS = { pt: 'Português', en: 'Inglês', es: 'Espanhol', de: 'Alemão', fr: 'Francês', it: 'Italiano', other: 'Outro' };
+  const MONTHS_PT = ['Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho', 'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro'];
+
+  const ui = { year: 'ALL', month: 'ALL', author: 'ALL', type: 'ALL', lang: 'ALL', shop: 'ALL', search: '', sort: 'value' };
+
+  function norm(s) {
+    return String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+  }
+  function esc(str) {
+    return String(str ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  const EDITION_RX = /\s*\((english|portuguese|spanish|german|french|italian) edition\)\s*$|\s*\(edi[cç][aã]o (em )?(portugu[eê]s|ingl[eê]s|espanhol)\)\s*$|\s*\(edici[oó]n (espa[nñ]ola|en espa[nñ]ol)\)\s*$/i;
+  const SERIES_RX = /\(([^()]*?)\s*[-–—,:;]?\s*(?:livro|book|vol\.?|volume|libro|band|tome|parte|part|#)\s*(\d+)\s*\)\s*$/i;
+  const SERIES_RX2 = /^(.*?)\s*[-–—:]\s*(?:livro|book|vol\.?|volume|libro)\s*(\d+)\s*$/i;
+
+  function editionLang(title) {
+    const m = String(title).match(EDITION_RX);
+    if (!m) return null;
+    const t = norm(m[0]);
+    if (t.includes('english') || t.includes('ingles')) return 'en';
+    if (t.includes('portugu')) return 'pt';
+    if (t.includes('spanish') || t.includes('espan')) return 'es';
+    if (t.includes('german')) return 'de';
+    if (t.includes('french')) return 'fr';
+    if (t.includes('italian')) return 'it';
+    return null;
+  }
+
+  const STOP = {
+    pt: ['o', 'a', 'os', 'as', 'de', 'do', 'da', 'dos', 'das', 'que', 'e', 'um', 'uma', 'nao', 'com', 'para', 'no', 'na', 'em', 'seu', 'sua', 'livro', 'serie', 'meu', 'minha', 'entre', 'sem', 'por'],
+    en: ['the', 'of', 'and', 'to', 'in', 'my', 'his', 'her', 'a', 'an', 'book', 'series', 'with', 'for', 'from', 'by', 'on', 'your', 'love', 'who', 'that', 'mark', 'edition'],
+    es: ['el', 'la', 'los', 'las', 'del', 'y', 'un', 'una', 'con', 'para', 'libro', 'por', 'su', 'en'],
+  };
+  function guessLang(title) {
+    const ed = editionLang(title);
+    if (ed) return ed;
+    const words = norm(title).replace(/[^a-z0-9 ]/g, ' ').split(' ').filter(Boolean);
+    const score = {};
+    for (const [lang, list] of Object.entries(STOP)) score[lang] = words.filter((w) => list.includes(w)).length;
+    if (/[ãõç]/i.test(title)) score.pt = (score.pt || 0) + 2;
+    if (/[ñ¿¡]/i.test(title)) score.es = (score.es || 0) + 2;
+    const best = Object.entries(score).sort((a, b) => b[1] - a[1])[0];
+    return best && best[1] > 0 ? best[0] : 'other';
+  }
+
+  function parseTitle(rawTitle) {
+    let title = String(rawTitle || '').trim();
+    const lang = editionLang(title);
+    title = title.replace(EDITION_RX, '').trim();
+    let series = null, vol = null, clean = title;
+    let m = title.match(SERIES_RX);
+    if (m && m[1].trim()) {
+      series = m[1].trim().replace(/^(s[eé]rie|series|saga|trilogia|trilogy)\s+/i, (x) => x).replace(/\s+$/, '');
+      vol = Number(m[2]);
+      clean = title.slice(0, m.index).trim();
+    } else if ((m = title.match(SERIES_RX2))) {
+      series = m[1].trim(); vol = Number(m[2]); clean = title;
+    }
+    clean = clean.replace(/[:\-–—]\s*$/, '').trim();
+    return { clean: clean || title, series, vol, lang };
+  }
+
+  const isEbookAsin = (a) => /^B0[0-9A-Z]{8}$/i.test(String(a || '').trim());
+
+  /** Junta vendas + KENP em livros (chave = título sem edição + autor) */
+  function buildBooks(dataset, catalogMeta) {
+    const books = {};
+    const keyOf = (title, author) => `${norm(String(title).replace(EDITION_RX, ''))}|${norm(author)}`;
+    const touch = (title, author, asin) => {
+      const key = keyOf(title, author);
+      if (!books[key]) {
+        const p = parseTitle(title);
+        books[key] = { key, title: String(title).trim(), author: String(author).trim(), asins: new Set(), ebookAsin: null, parsed: p };
+      }
+      const b = books[key];
+      if (asin) {
+        b.asins.add(asin);
+        if (!b.ebookAsin && isEbookAsin(asin)) b.ebookAsin = asin.toUpperCase();
+      }
+      return b;
+    };
+    for (const s of dataset.sales) touch(s.title, s.author, s.asin);
+    for (const k of dataset.kenp) touch(k.title, k.author, k.asin);
+
+    for (const b of Object.values(books)) {
+      const o = (catalogMeta && catalogMeta[b.key]) || {};
+      const autoSeries = b.parsed.series;
+      b.series = o.series !== undefined ? (o.series || null) : autoSeries;
+      b.vol = o.vol !== undefined ? o.vol : b.parsed.vol;
+      b.lang = o.lang || b.parsed.lang || guessLang(b.title);
+      b.displayTitle = o.title || b.parsed.clean;
+      b.asin = o.asin || b.ebookAsin || [...b.asins][0] || '';
+      b.override = o;
+    }
+    // idioma não detectado: usa o idioma mais comum do mesmo autor
+    const byAuthor = {};
+    for (const b of Object.values(books)) {
+      if (b.lang === 'other' || b.override.lang) continue;
+      const m = byAuthor[b.author] || (byAuthor[b.author] = {});
+      m[b.lang] = (m[b.lang] || 0) + 1;
+    }
+    for (const b of Object.values(books)) {
+      if (b.lang !== 'other' || b.override.lang) continue;
+      const m = byAuthor[b.author];
+      if (m) b.lang = Object.entries(m).sort((x, y) => y[1] - x[1])[0][0];
+    }
+    return { books, keyOf };
+  }
+
+  function emptyStats() {
+    return { paid: 0, free: 0, pages: 0, gross: 0, net: 0 };
+  }
+  function addStats(a, b) {
+    a.paid += b.paid; a.free += b.free; a.pages += b.pages; a.gross += b.gross; a.net += b.net;
+    return a;
+  }
+
+  function rowPasses(r) {
+    if (ui.year !== 'ALL' && r.month.slice(0, 4) !== ui.year) return false;
+    if (ui.month !== 'ALL' && r.month.slice(5, 7) !== ui.month) return false;
+    if (ui.shop !== 'ALL' && r.marketplace !== ui.shop) return false;
+    return true;
+  }
+
+  function coverSources(asin) {
+    if (!asin || !isEbookAsin(asin)) return [];
+    return [
+      `https://m.media-amazon.com/images/P/${asin}.01._SCLZZZZZZZ_SX400_.jpg`,
+      `https://images-na.ssl-images-amazon.com/images/P/${asin}.01._SCLZZZZZZZ_.jpg`,
+      `https://images-na.ssl-images-amazon.com/images/P/${asin}.01.LZZZZZZZ.jpg`,
+    ];
+  }
+
+  function coverHtml(b, covers) {
+    const custom = covers && covers[b.key];
+    const srcs = custom ? [custom] : coverSources(b.asin);
+    const hue = [...b.key].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7);
+    return `
+      <div class="cover" style="--h:${hue}">
+        <div class="cover-ph"><span>${esc(b.displayTitle)}</span><small>${esc(b.author)}</small></div>
+        ${srcs.length ? `<img alt="" loading="lazy" referrerpolicy="no-referrer" data-srcs="${esc(JSON.stringify(srcs))}" src="${esc(srcs[0])}" />` : ''}
+      </div>`;
+  }
+
+  function statsHtml(st) {
+    return `
+      <div class="cstats tabular">
+        <div class="cst"><small>Pagos</small><strong class="val-ebook">${KDP.fmtInt(st.paid)}</strong></div>
+        <div class="cst"><small>Grátis</small><strong class="val-free">${KDP.fmtInt(st.free)}</strong></div>
+        <div class="cst"><small>Total</small><strong>${KDP.fmtInt(st.paid + st.free)}</strong></div>
+        <div class="cst cst-wide"><small>Páginas lidas</small><strong class="val-kenp">${KDP.fmtInt(st.pages)}</strong></div>
+        <div class="cst cst-wide"><small>Valor líquido</small><strong class="val-total">${KDP.fmtBRL(st.net)}</strong></div>
+      </div>`;
+  }
+
+  function bookCard(b, covers) {
+    const volTag = b.series && b.vol ? `<span class="pill pill-primary">Livro ${b.vol}</span>` : '';
+    return `
+      <article class="book-card" data-book="${esc(b.key)}">
+        ${coverHtml(b, covers)}
+        <div class="book-info">
+          <h4 title="${esc(b.title)}">${esc(b.displayTitle)}</h4>
+          <div class="book-sub">${esc(b.author)} · ${LANGS[b.lang] || b.lang} ${volTag}</div>
+          ${statsHtml(b.stats)}
+          <button class="btn btn-sm book-edit" data-edit-book="${esc(b.key)}" title="Editar série, idioma e capa">Editar</button>
+        </div>
+      </article>`;
+  }
+
+  /**
+   * ctx: { root, dataset, analysis, catalogMeta, covers, onMetaChange(key, patch|null), onCoverChange(key, dataUrl|null) }
+   */
+  KDP.renderCatalogTab = function (ctx) {
+    const root = ctx.root;
+    if (!root || !ctx.dataset || !ctx.analysis) return;
+    const a = ctx.analysis;
+    const { books, keyOf } = buildBooks(ctx.dataset, ctx.catalogMeta);
+    const allBooks = Object.values(books);
+
+    // opções de filtro
+    const years = new Set(), shops = new Set();
+    for (const r of ctx.dataset.sales.concat(ctx.dataset.kenp)) { years.add(r.month.slice(0, 4)); shops.add(r.marketplace); }
+    const authors = [...new Set(allBooks.map((b) => b.author))].sort((x, y) => x.localeCompare(y));
+    const langs = [...new Set(allBooks.map((b) => b.lang))];
+
+    // estatísticas por livro no período/loja filtrados
+    for (const b of allBooks) b.stats = emptyStats();
+    for (const s of ctx.dataset.sales) {
+      if (!rowPasses(s)) continue;
+      const b = books[keyOf(s.title, s.author)];
+      if (!b) continue;
+      if (s.isFree) b.stats.free += s.netUnits; else b.stats.paid += s.netUnits;
+      const v = a.valueSale(s); b.stats.gross += v.gross; b.stats.net += v.net;
+    }
+    for (const k of ctx.dataset.kenp) {
+      if (!rowPasses(k)) continue;
+      const b = books[keyOf(k.title, k.author)];
+      if (!b) continue;
+      b.stats.pages += k.pages;
+      const v = a.valueKenp(k); b.stats.gross += v.gross; b.stats.net += v.net;
+    }
+
+    const q = norm(ui.search);
+    const visible = allBooks.filter((b) => {
+      if (ui.author !== 'ALL' && b.author !== ui.author) return false;
+      if (ui.type === 'series' && !b.series) return false;
+      if (ui.type === 'single' && b.series) return false;
+      if (ui.lang !== 'ALL' && b.lang !== ui.lang) return false;
+      if (q && !norm(`${b.title} ${b.series || ''} ${b.author}`).includes(q)) return false;
+      const active = b.stats.paid || b.stats.free || b.stats.pages;
+      return active || (ui.year === 'ALL' && ui.month === 'ALL' && ui.shop === 'ALL');
+    });
+
+    // agrupa séries
+    const seriesMap = {};
+    const singles = [];
+    for (const b of visible) {
+      if (b.series) {
+        const sk = `${norm(b.series)}|${norm(b.author)}`;
+        if (!seriesMap[sk]) seriesMap[sk] = { name: b.series, author: b.author, books: [], stats: emptyStats() };
+        seriesMap[sk].books.push(b);
+        addStats(seriesMap[sk].stats, b.stats);
+      } else singles.push(b);
+    }
+    const sortVal = (st) => (ui.sort === 'pages' ? st.pages : ui.sort === 'units' ? st.paid + st.free : st.net);
+    const seriesList = Object.values(seriesMap).sort((x, y) => sortVal(y.stats) - sortVal(x.stats));
+    seriesList.forEach((s) => s.books.sort((x, y) => (x.vol || 99) - (y.vol || 99) || x.displayTitle.localeCompare(y.displayTitle)));
+    singles.sort((x, y) => sortVal(y.stats) - sortVal(x.stats));
+    const total = visible.reduce((acc, b) => addStats(acc, b.stats), emptyStats());
+
+    const opt = (v, label, cur) => `<option value="${esc(v)}" ${cur === v ? 'selected' : ''}>${esc(label)}</option>`;
+    root.innerHTML = `
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <h3 class="panel-title">Catálogo</h3>
+            <p class="panel-subtitle">${visible.length} livro(s) · ${seriesList.length} série(s) · valores líquidos em R$ (após retenção EUA)</p>
+          </div>
+        </div>
+        <div class="filters-bar cat-filters">
+          <select class="select" data-f="year">${opt('ALL', 'Ano: todos', ui.year)}${[...years].sort().reverse().map((y) => opt(y, y, ui.year)).join('')}</select>
+          <select class="select" data-f="month">${opt('ALL', 'Mês: todos', ui.month)}${MONTHS_PT.map((n, i) => opt(String(i + 1).padStart(2, '0'), n, ui.month)).join('')}</select>
+          <select class="select" data-f="author">${opt('ALL', 'Autor: todos', ui.author)}${authors.map((x) => opt(x, x, ui.author)).join('')}</select>
+          <select class="select" data-f="type">${opt('ALL', 'Tipo: todos', ui.type)}${opt('series', 'Série', ui.type)}${opt('single', 'Único', ui.type)}</select>
+          <select class="select" data-f="lang">${opt('ALL', 'Idioma: todos', ui.lang)}${langs.map((l) => opt(l, LANGS[l] || l, ui.lang)).join('')}</select>
+          <select class="select" data-f="shop">${opt('ALL', 'Loja: todas', ui.shop)}${[...shops].sort().map((s) => opt(s, `${s} (${KDP.getShopMeta(s).currency})`, ui.shop)).join('')}</select>
+          <select class="select" data-f="sort">${opt('value', 'Ordenar: valor', ui.sort)}${opt('units', 'Ordenar: unidades', ui.sort)}${opt('pages', 'Ordenar: páginas', ui.sort)}</select>
+          <input type="search" class="input" data-f="search" placeholder="Buscar título, série ou autor…" value="${esc(ui.search)}" />
+        </div>
+        <div class="cat-total">${statsHtml(total)}</div>
+      </div>
+
+      ${seriesList.map((s) => `
+        <section class="panel series-block">
+          <div class="series-head">
+            <div>
+              <span class="pill pill-primary">Série · ${s.books.length} livro(s)</span>
+              <h3 class="panel-title">${esc(s.name)}</h3>
+              <p class="panel-subtitle">${esc(s.author)}</p>
+            </div>
+            <div class="series-stats">${statsHtml(s.stats)}</div>
+          </div>
+          <div class="book-grid">${s.books.map((b) => bookCard(b, ctx.covers)).join('')}</div>
+        </section>`).join('')}
+
+      ${singles.length ? `
+        <section class="panel">
+          <div class="panel-header"><div><h3 class="panel-title">Livros únicos</h3><p class="panel-subtitle">${singles.length} livro(s) fora de série</p></div></div>
+          <div class="book-grid">${singles.map((b) => bookCard(b, ctx.covers)).join('')}</div>
+        </section>` : ''}
+
+      ${!visible.length ? '<div class="panel"><div class="empty-note">Nenhum livro com esses filtros.</div></div>' : ''}
+
+      <dialog class="book-dialog" id="bookDialog">
+        <form method="dialog" id="bookForm">
+          <h3>Editar livro</h3>
+          <p class="panel-subtitle" id="bookFormTitle"></p>
+          <label class="exp-field"><span>Nome no catálogo</span><input class="input" name="title" maxlength="160" /></label>
+          <label class="exp-field"><span>Série (deixe vazio se for livro único)</span><input class="input" name="series" maxlength="120" list="seriesNames" /></label>
+          <datalist id="seriesNames">${[...new Set(allBooks.map((b) => b.series).filter(Boolean))].map((n) => `<option value="${esc(n)}">`).join('')}</datalist>
+          <div class="bf-row">
+            <label class="exp-field"><span>Nº na série</span><input class="input" name="vol" type="number" min="1" step="1" /></label>
+            <label class="exp-field"><span>Idioma</span><select class="select" name="lang">${Object.entries(LANGS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></label>
+          </div>
+          <label class="exp-field"><span>ASIN do eBook (para a capa)</span><input class="input" name="asin" maxlength="12" /></label>
+          <label class="exp-field"><span>Capa própria (imagem)</span><input class="input" name="cover" type="file" accept="image/*" /></label>
+          <div class="bf-actions">
+            <button type="button" class="btn btn-sm btn-danger-ghost" id="bookResetCover">Usar capa da Amazon</button>
+            <button type="button" class="btn btn-sm" id="bookResetAuto">Restaurar automático</button>
+            <span style="flex:1"></span>
+            <button type="button" class="btn btn-sm" id="bookCancel">Cancelar</button>
+            <button type="submit" class="btn btn-sm btn-primary">Salvar</button>
+          </div>
+        </form>
+      </dialog>
+    `;
+
+    // capas: tenta as fontes em ordem; imagem 1×1 da Amazon = sem capa
+    root.querySelectorAll('.cover img').forEach((img) => {
+      const srcs = JSON.parse(img.dataset.srcs || '[]');
+      let i = 0;
+      const next = () => { i++; if (i < srcs.length) img.src = srcs[i]; else img.remove(); };
+      img.addEventListener('error', next);
+      img.addEventListener('load', () => {
+        if (img.naturalWidth < 20) next(); else img.classList.add('loaded');
+      });
+    });
+
+    // filtros
+    root.querySelectorAll('[data-f]').forEach((el) => {
+      const ev = el.tagName === 'INPUT' ? 'input' : 'change';
+      el.addEventListener(ev, () => {
+        ui[el.dataset.f] = el.value;
+        clearTimeout(KDP._catTimer);
+        KDP._catTimer = setTimeout(() => {
+          KDP.renderCatalogTab(ctx);
+          if (el.dataset.f === 'search') {
+            const s = root.querySelector('[data-f="search"]');
+            if (s) { s.focus(); s.setSelectionRange(s.value.length, s.value.length); }
+          }
+        }, el.tagName === 'INPUT' ? 250 : 0);
+      });
+    });
+
+    // edição
+    const dlg = root.querySelector('#bookDialog');
+    const form = root.querySelector('#bookForm');
+    let editing = null;
+    root.querySelectorAll('[data-edit-book]').forEach((btn) => btn.addEventListener('click', () => {
+      editing = books[btn.dataset.editBook];
+      if (!editing) return;
+      form.reset();
+      root.querySelector('#bookFormTitle').textContent = `${editing.title} — ${editing.author}`;
+      form.title.value = editing.displayTitle;
+      form.series.value = editing.series || '';
+      form.vol.value = editing.vol || '';
+      form.lang.value = LANGS[editing.lang] ? editing.lang : 'other';
+      form.asin.value = editing.asin || '';
+      root.querySelector('#bookResetCover').disabled = !(ctx.covers && ctx.covers[editing.key]);
+      dlg.showModal();
+    }));
+    root.querySelector('#bookCancel').addEventListener('click', () => dlg.close());
+    root.querySelector('#bookResetCover').addEventListener('click', () => { dlg.close(); ctx.onCoverChange(editing.key, null); });
+    root.querySelector('#bookResetAuto').addEventListener('click', () => { dlg.close(); ctx.onMetaChange(editing.key, null); });
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const b = editing;
+      const patch = {};
+      const t = form.title.value.trim();
+      if (t && t !== b.parsed.clean) patch.title = t;
+      const series = form.series.value.trim();
+      if ((series || null) !== (b.parsed.series || null)) patch.series = series;
+      const vol = Number(form.vol.value) > 0 ? Math.floor(Number(form.vol.value)) : null;
+      if (vol !== (b.parsed.vol || null)) patch.vol = vol;
+      const autoLang = b.parsed.lang || guessLang(b.title);
+      if (form.lang.value !== autoLang) patch.lang = form.lang.value;
+      const asin = form.asin.value.trim().toUpperCase();
+      if (asin && asin !== (b.ebookAsin || '')) patch.asin = asin;
+      const file = form.cover.files && form.cover.files[0];
+      dlg.close();
+      ctx.onMetaChange(b.key, Object.keys(patch).length ? patch : null);
+      if (file) {
+        try { ctx.onCoverChange(b.key, await resizeImage(file, 360)); } catch (err) { console.error(err); }
+      }
+    });
+  };
+
+  function resizeImage(file, maxW) {
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        const scale = Math.min(1, maxW / img.naturalWidth);
+        const c = document.createElement('canvas');
+        c.width = Math.round(img.naturalWidth * scale);
+        c.height = Math.round(img.naturalHeight * scale);
+        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+        URL.revokeObjectURL(url);
+        resolve(c.toDataURL('image/jpeg', 0.82));
+      };
+      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Imagem inválida')); };
+      img.src = url;
+    });
+  }
+
+  KDP._catalogInternals = { parseTitle, guessLang };
+})(window);

@@ -678,6 +678,34 @@
       };
     });
 
+    // Valoração de qualquer linha (venda ou KENP) em qualquer mês — usada no Catálogo e na Contabilidade
+    const monthValCache = {};
+    function monthVal(m) {
+      if (!monthValCache[m]) {
+        const mFx = resolveMonthFx(m, options).fx;
+        monthValCache[m] = { fx: mFx, kenpBrl: buildKenpRatesForMonth(mFx).rates };
+      }
+      return monthValCache[m];
+    }
+    function kenpLocal(shop) {
+      return autoCal.localRates[shop] || { currency: KDP.getShopMeta(shop).currency, rate: 0.0035 };
+    }
+    const valueSale = (s) => {
+      const gross = s.royalty * (monthVal(s.month).fx[s.currency] || 1);
+      return { gross, net: gross * (1 - taxFactor(s.marketplace)) };
+    };
+    const valueKenp = (k) => {
+      const rate = k.month === selectedMonth ? effectiveKenpRate(k.marketplace) : (monthVal(k.month).kenpBrl[k.marketplace] || 0.021);
+      const gross = k.pages * rate;
+      return { gross, net: gross * (1 - taxFactor(k.marketplace)) };
+    };
+    /** KENP em moeda local: { currency, amount } */
+    const kenpInLocalCurrency = (k) => {
+      const info = kenpLocal(k.marketplace);
+      const scale = k.month === selectedMonth ? kenpScale : 1;
+      return { currency: info.currency, amount: k.pages * info.rate * scale };
+    };
+
     const currIdx = monthlyHistory.findIndex((x) => x.month === selectedMonth);
     const prevMonth = currIdx > 0 ? monthlyHistory[currIdx - 1] : null;
 
@@ -705,6 +733,11 @@
       marketplacesMonth,
       monthlyHistory,
       prevMonth,
+      valueSale,
+      valueKenp,
+      kenpInLocalCurrency,
+      monthFx: (m) => monthVal(m).fx,
+      isUsStore,
     };
   };
 })(window);

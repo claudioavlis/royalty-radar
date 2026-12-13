@@ -179,7 +179,9 @@
         <button class="tab-btn" data-tab="daily">Diário</button>
         <button class="tab-btn" data-tab="authors">Escritores</button>
         <button class="tab-btn" data-tab="books">Livros &amp; lojas</button>
-        <button class="tab-btn" data-tab="expenses">Despesas da empresa</button>
+        <button class="tab-btn" data-tab="catalog">Catálogo</button>
+        <button class="tab-btn" data-tab="expenses">Contabilidade</button>
+        <button class="tab-btn" data-tab="sheets">Planilhas KDP</button>
       </nav>
 
       <!-- TAB 1: Overview & Projection -->
@@ -418,9 +420,20 @@
         </div>
       </div>
 
-      <!-- TAB 5: Despesas da empresa -->
+      <!-- TAB: Catálogo -->
+      <div id="tab-catalog" class="tab-pane hidden">
+        <div id="catalogRoot"></div>
+      </div>
+
+      <!-- TAB: Contabilidade (despesas, imposto e royalties por moeda) -->
       <div id="tab-expenses" class="tab-pane hidden">
         <div id="expensesRoot"></div>
+        <div id="invoiceRoot"></div>
+      </div>
+
+      <!-- TAB: Planilhas KDP (todas as abas guardadas) -->
+      <div id="tab-sheets" class="tab-pane hidden">
+        <div id="sheetsRoot"></div>
       </div>
     </section>
   </main>
@@ -525,6 +538,8 @@
   <script src="assets/js/charts.js"></script>
   <script src="assets/js/exporter.js"></script>
   <script src="assets/js/expenses.js"></script>
+  <script src="assets/js/accounting.js"></script>
+  <script src="assets/js/catalog.js"></script>
   <script src="assets/js/app.js"></script>
   <script type="module" src="assets/js/cloud.js"></script>
 </body>

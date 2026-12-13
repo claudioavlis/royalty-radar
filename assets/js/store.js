@@ -30,7 +30,7 @@
   }
 
   KDP.emptyStore = function () {
-    return { meta: { prefs: {}, fx: {}, uploads: [], summary: {} }, months: {} };
+    return { meta: { prefs: {}, fx: {}, uploads: [], summary: {} }, months: {}, raw: {}, rawMisc: {}, covers: {} };
   };
 
   /** Converte os documentos vindos do Firestore em store { meta, months } */
@@ -39,6 +39,12 @@
     for (const [k, v] of Object.entries(docs || {})) {
       if (k === 'meta') {
         store.meta = Object.assign(store.meta, v || {});
+      } else if (k === 'covers') {
+        store.covers = v || {};
+      } else if (k === 'r_misc') {
+        store.rawMisc = v || {};
+      } else if (k.startsWith('r_')) {
+        store.raw[k.slice(2)] = v || {};
       } else if (k.startsWith('m_')) {
         store.months[k.slice(2)] = { s: (v && v.s) || [], k: (v && v.k) || [] };
       }
@@ -47,6 +53,52 @@
   };
 
   KDP.docKeyForMonth = (month) => `m_${month}`;
+  KDP.docKeyForRaw = (month) => (month === 'misc' ? 'r_misc' : `r_${month}`);
+
+  /** Reordena linhas antigas para um novo cabeçalho (colunas casadas pelo nome) */
+  function remapRows(rows, fromH, toH) {
+    if (!fromH || fromH.join('\u0001') === toH.join('\u0001')) return rows;
+    const idx = toH.map((h) => fromH.indexOf(h));
+    return rows.map((r) => idx.map((i) => (i >= 0 ? r[i] : '')));
+  }
+
+  /**
+   * Guarda todas as abas do relatório (tabelas brutas).
+   * Abas com data: por mês, substituindo as datas que o arquivo cobre.
+   * Abas mensais (ex.: Resumo): substitui os meses presentes no arquivo.
+   * Abas sem data: guarda a versão mais recente inteira.
+   */
+  function mergeRawSheets(next, rawSheets, changedRaw) {
+    for (const sh of rawSheets || []) {
+      if (sh.kind === 'none') {
+        next.rawMisc[sh.name] = { h: sh.headers, r: sh.rows.map((x) => x.cells), at: new Date().toISOString() };
+        changedRaw.add('misc');
+        continue;
+      }
+      const keyed = sh.rows.filter((x) => x.key);
+      if (!keyed.length) continue;
+      const keys = keyed.map((x) => x.key).sort();
+      const minK = keys[0], maxK = keys[keys.length - 1];
+      const monthOf = (k) => k.slice(0, 7);
+      const months = sh.kind === 'date' ? monthsBetween(minK, maxK) : Array.from(new Set(keys.map(monthOf)));
+      for (const m of months) {
+        const doc = Object.assign({}, next.raw[m] || {});
+        const prev = doc[sh.name] || { h: sh.headers, r: [] };
+        const prevRows = remapRows(prev.r, prev.h, sh.headers);
+        const dc = sh.dateCol;
+        const keep = sh.kind === 'date'
+          ? prevRows.filter((r) => { const d = String(r[dc] || ''); return d < minK || d > maxK; })
+          : [];
+        const add = keyed.filter((x) => monthOf(x.key) === m).map((x) => x.cells);
+        const rows = keep.concat(add);
+        if (sh.kind === 'date') rows.sort((a, b) => String(a[dc]).localeCompare(String(b[dc])));
+        if (!rows.length && !doc[sh.name]) continue;
+        doc[sh.name] = { h: sh.headers, d: dc, r: rows };
+        next.raw[m] = doc;
+        changedRaw.add(m);
+      }
+    }
+  }
 
   function monthsBetween(minDate, maxDate) {
     const out = [];
@@ -64,7 +116,15 @@
    * Retorna { store, changedMonths: [...], stats }.
    */
   KDP.mergeParsedIntoStore = function (store, parsed) {
-    const next = { meta: JSON.parse(JSON.stringify(store.meta)), months: Object.assign({}, store.months) };
+    const next = {
+      meta: JSON.parse(JSON.stringify(store.meta)),
+      months: Object.assign({}, store.months),
+      raw: Object.assign({}, store.raw || {}),
+      rawMisc: Object.assign({}, store.rawMisc || {}),
+      covers: store.covers || {},
+    };
+    const changedRaw = new Set();
+    mergeRawSheets(next, parsed.rawSheets, changedRaw);
     const minDate = parsed.minDate;
     const maxDate = parsed.maxDate;
     const changedMonths = [];
@@ -103,14 +163,22 @@
     return {
       store: next,
       changedMonths,
+      changedRaw: Array.from(changedRaw),
       stats: { replacedSales, replacedKenp, addedSales: parsed.sales.length, addedKenp: parsed.kenp.length },
     };
   };
 
   /** Remove um mês do store */
   KDP.removeMonthFromStore = function (store, month) {
-    const next = { meta: JSON.parse(JSON.stringify(store.meta)), months: Object.assign({}, store.months) };
+    const next = {
+      meta: JSON.parse(JSON.stringify(store.meta)),
+      months: Object.assign({}, store.months),
+      raw: Object.assign({}, store.raw || {}),
+      rawMisc: store.rawMisc || {},
+      covers: store.covers || {},
+    };
     delete next.months[month];
+    delete next.raw[month];
     if (next.meta.summary) delete next.meta.summary[month];
     if (next.meta.fx) delete next.meta.fx[month];
     return next;
