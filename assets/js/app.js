@@ -331,6 +331,23 @@
     renderDailyTab();
     renderAuthorsTab();
     renderBooksAndShopsTab();
+    renderExpensesTab();
+  }
+
+  function renderExpensesTab() {
+    if (!KDP.renderExpensesTab) return;
+    KDP.renderExpensesTab({
+      root: document.getElementById('expensesRoot'),
+      analysis: state.analysis,
+      selectedMonth: state.selectedMonth,
+      expenses: state.store.meta.expenses,
+      onChange(next) {
+        state.store.meta.expenses = next;
+        persistMetaSoon();
+        renderExpensesTab();
+        if (!canSave()) showToast('Modo local: as despesas não ficam salvas.', true);
+      },
+    });
   }
 
   function renderOverviewTab() {
@@ -950,6 +967,11 @@
   global.onKdpCloudData = function (docs, initial) {
     state.store = KDP.storeFromDocs(docs);
     loadPrefsFromStore();
+    if (!state.store.meta.expenses && KDP.defaultExpenses) {
+      // primeira vez: cria a lista com a contabilidade (Contajá) e o imposto padrão de 6%
+      state.store.meta.expenses = KDP.defaultExpenses();
+      persistMetaSoon();
+    }
     if (initial) setBusy(null);
     applyStoreToView();
     if (!document.getElementById('storedDrawer').classList.contains('hidden')) renderStoredDrawer();

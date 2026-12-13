@@ -1,0 +1,357 @@
+(function (global) {
+  'use strict';
+  const KDP = (global.KDPAnalytics = global.KDPAnalytics || {});
+
+  // ═══════════════════════════════════════════════════
+  // Despesas da empresa: custos (contabilidade, taxas, etc.) + imposto sobre a
+  // receita. Fica guardado em meta.expenses na conta do usuário.
+  //
+  // Tipos de despesa:
+  //   once     → valor único no mês de início
+  //   monthly  → valor todo mês a partir do início (count = nº de parcelas; vazio = sem fim)
+  //   annual   → valor no mês de início e a cada 12 meses
+  // ═══════════════════════════════════════════════════
+
+  const KIND_LABEL = { once: 'Única', monthly: 'Mensal / parcela', annual: 'Anual' };
+
+  KDP.defaultExpenses = function () {
+    return {
+      taxRate: 0.06,
+      taxBase: 'net',
+      items: [
+        {
+          id: 'contaja-plano',
+          name: 'Contajá — abertura + contabilidade (1º ano)',
+          kind: 'monthly',
+          amount: 200,
+          count: 12,
+          start: '2026-12',
+          active: true,
+          note: 'Contrato assinado em 10/12/2026 (vigência 12 meses). O valor exato da parcela não aparece nos e-mails — confira no app da Contajá/fatura do cartão e ajuste aqui.',
+        },
+        {
+          id: 'contaja-endereco',
+          name: 'Contajá — taxa anual do endereço fiscal',
+          kind: 'annual',
+          amount: 200,
+          count: null,
+          start: '2026-12',
+          active: false,
+          note: 'R$ 200/ano só se usar o endereço fiscal da Contajá (cláusula 5.7 do contrato). Ative se for o seu caso.',
+        },
+      ],
+    };
+  };
+
+  KDP.normalizeExpenses = function (raw) {
+    const base = raw && typeof raw === 'object' ? raw : KDP.defaultExpenses();
+    const taxRate = Number.isFinite(base.taxRate) ? Math.min(Math.max(base.taxRate, 0), 1) : 0.06;
+    return {
+      taxRate,
+      taxBase: base.taxBase === 'gross' ? 'gross' : 'net',
+      items: Array.isArray(base.items) ? base.items.filter((i) => i && i.id) : [],
+    };
+  };
+
+  function monthIndex(ym) {
+    const [y, m] = String(ym).split('-').map(Number);
+    return y * 12 + (m - 1);
+  }
+  function monthFromIndex(i) {
+    const y = Math.floor(i / 12);
+    const m = (i % 12) + 1;
+    return `${y}-${String(m).padStart(2, '0')}`;
+  }
+
+  /** Valor de um item em determinado mês (YYYY-MM). */
+  KDP.expenseAmountInMonth = function (item, month) {
+    if (!item || item.active === false || !item.start || !(item.amount > 0)) return 0;
+    const diff = monthIndex(month) - monthIndex(item.start);
+    if (diff < 0) return 0;
+    if (item.kind === 'once') return diff === 0 ? item.amount : 0;
+    if (item.kind === 'annual') return diff % 12 === 0 ? item.amount : 0;
+    // monthly
+    const count = Number(item.count) > 0 ? Number(item.count) : Infinity;
+    return diff < count ? item.amount : 0;
+  };
+
+  /** Total contratado de um item (null quando não tem fim). */
+  KDP.expenseContractTotal = function (item) {
+    if (!item || !(item.amount > 0)) return 0;
+    if (item.kind === 'once') return item.amount;
+    if (item.kind === 'monthly') return Number(item.count) > 0 ? item.amount * Number(item.count) : null;
+    return null;
+  };
+
+  /**
+   * Monta a DRE simplificada por mês.
+   * history: analysis.monthlyHistory ({ month, grossBrl, usTaxBrl, totalBrl })
+   */
+  KDP.computeCompanyPnl = function (history, expenses) {
+    const exp = KDP.normalizeExpenses(expenses);
+    const revenueByMonth = {};
+    for (const h of history || []) revenueByMonth[h.month] = h;
+
+    const monthSet = new Set(Object.keys(revenueByMonth));
+    const now = new Date();
+    const currentMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    // inclui meses com despesa até o mês atual (ou até o último mês com dados)
+    const lastIdx = Math.max(monthIndex(currentMonth), ...[...monthSet].map(monthIndex));
+    for (const it of exp.items) {
+      if (it.active === false || !it.start) continue;
+      for (let i = monthIndex(it.start); i <= lastIdx; i++) {
+        if (KDP.expenseAmountInMonth(it, monthFromIndex(i)) > 0) monthSet.add(monthFromIndex(i));
+      }
+    }
+
+    const rows = [...monthSet].sort().map((month) => {
+      const h = revenueByMonth[month];
+      const revenue = h ? h.totalBrl : 0;
+      const gross = h ? h.grossBrl : 0;
+      const usTax = h ? h.usTaxBrl : 0;
+      const taxBaseValue = exp.taxBase === 'gross' ? gross : revenue;
+      const tax = taxBaseValue * exp.taxRate;
+      const items = exp.items
+        .map((it) => ({ item: it, value: KDP.expenseAmountInMonth(it, month) }))
+        .filter((x) => x.value > 0);
+      const costs = items.reduce((s, x) => s + x.value, 0);
+      return { month, hasData: !!h, gross, usTax, revenue, tax, costs, items, profit: revenue - tax - costs };
+    });
+
+    const totals = rows.reduce((acc, r) => {
+      acc.revenue += r.revenue; acc.tax += r.tax; acc.costs += r.costs; acc.profit += r.profit; acc.gross += r.gross;
+      return acc;
+    }, { revenue: 0, tax: 0, costs: 0, profit: 0, gross: 0 });
+
+    return { expenses: exp, rows, totals };
+  };
+
+  // ───────────────────────── UI ─────────────────────────
+
+  function esc(str) {
+    return String(str ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+  const money = (v) => KDP.fmtBRL(v);
+  const signed = (v) => `<span style="color:${v < 0 ? 'var(--danger)' : 'var(--kenp)'}">${KDP.fmtBRL(v)}</span>`;
+
+  function itemSchedule(it) {
+    const start = it.start ? KDP.formatMonthLabel(it.start) : '—';
+    if (it.kind === 'once') return `Em ${start}`;
+    if (it.kind === 'annual') return `Todo ano desde ${start}`;
+    return Number(it.count) > 0 ? `${it.count}× desde ${start}` : `Todo mês desde ${start}`;
+  }
+
+  /**
+   * ctx: { root, analysis, selectedMonth, expenses, onChange(newExpenses) }
+   */
+  KDP.renderExpensesTab = function (ctx) {
+    const root = ctx.root;
+    if (!root) return;
+    const history = (ctx.analysis && ctx.analysis.monthlyHistory) || [];
+    const pnl = KDP.computeCompanyPnl(history, ctx.expenses);
+    const exp = pnl.expenses;
+    const sel = pnl.rows.find((r) => r.month === ctx.selectedMonth) ||
+      { month: ctx.selectedMonth, revenue: 0, tax: 0, costs: 0, profit: 0, items: [] };
+    const taxPct = String(Math.round(exp.taxRate * 10000) / 100).replace('.', ',');
+    const baseLabel = exp.taxBase === 'gross' ? 'receita bruta' : 'receita líquida (após retenção EUA)';
+    const contracted = exp.items
+      .filter((i) => i.active !== false)
+      .reduce((s, i) => s + (KDP.expenseContractTotal(i) || 0), 0);
+
+    root.innerHTML = `
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <h3 class="panel-title">Resultado da empresa — ${esc(KDP.formatMonthLabel(sel.month))}</h3>
+            <p class="panel-subtitle">Royalties do mês − imposto (${taxPct}% sobre a ${baseLabel}) − despesas da empresa</p>
+          </div>
+        </div>
+        <div class="mini-stats">
+          <div class="mini-stat"><small>Receita líquida KDP</small><strong class="tabular">${money(sel.revenue)}</strong></div>
+          <div class="mini-stat"><small>Imposto (${taxPct}%)</small><strong class="tabular" style="color:var(--danger)">-${money(sel.tax)}</strong></div>
+          <div class="mini-stat"><small>Despesas do mês</small><strong class="tabular" style="color:var(--danger)">-${money(sel.costs)}</strong>
+            <div class="curr-tags">${sel.items.length ? sel.items.map((x) => esc(x.item.name)).join(' · ') : 'nenhuma'}</div></div>
+          <div class="mini-stat"><small>Lucro do mês</small><strong class="tabular">${signed(sel.profit)}</strong></div>
+        </div>
+
+        <div class="exp-tax-row">
+          <label class="exp-field">
+            <span>Imposto sobre a receita (%)</span>
+            <input type="text" inputmode="decimal" id="expTaxRate" class="input tabular" value="${taxPct}" placeholder="6" />
+          </label>
+          <label class="exp-field">
+            <span>Calcular sobre</span>
+            <select id="expTaxBase" class="select">
+              <option value="net" ${exp.taxBase === 'net' ? 'selected' : ''}>Receita líquida (após retenção EUA)</option>
+              <option value="gross" ${exp.taxBase === 'gross' ? 'selected' : ''}>Receita bruta</option>
+            </select>
+          </label>
+          <p class="exp-hint">Simples Nacional costuma ficar em torno de 6% no início. Confirme a alíquota com a contabilidade.</p>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <h3 class="panel-title">Despesas da empresa</h3>
+            <p class="panel-subtitle">Total contratado (itens ativos com fim definido): <strong>${money(contracted)}</strong></p>
+          </div>
+          <button class="btn btn-sm btn-primary" id="expAddBtn">+ Nova despesa</button>
+        </div>
+
+        <form id="expForm" class="exp-form hidden" autocomplete="off">
+          <input type="hidden" name="id" />
+          <label class="exp-field exp-grow"><span>Descrição</span><input class="input" name="name" required maxlength="80" placeholder="Ex.: Mensalidade contabilidade" /></label>
+          <label class="exp-field"><span>Valor (R$)</span><input class="input tabular" name="amount" required inputmode="decimal" placeholder="0,00" /></label>
+          <label class="exp-field"><span>Tipo</span>
+            <select class="select" name="kind">
+              <option value="monthly">Mensal / parcela</option>
+              <option value="once">Única</option>
+              <option value="annual">Anual</option>
+            </select></label>
+          <label class="exp-field exp-count"><span>Nº de parcelas</span><input class="input tabular" name="count" type="number" min="1" step="1" placeholder="sem fim" /></label>
+          <label class="exp-field"><span>Início</span><input class="input" name="start" type="month" required /></label>
+          <label class="exp-field exp-grow"><span>Observação</span><input class="input" name="note" maxlength="240" placeholder="opcional" /></label>
+          <div class="exp-form-actions">
+            <button type="button" class="btn btn-sm" id="expCancel">Cancelar</button>
+            <button type="submit" class="btn btn-sm btn-primary">Salvar</button>
+          </div>
+        </form>
+
+        <div class="table-wrap">
+          <table class="exp-table">
+            <thead><tr>
+              <th>Ativa</th><th>Despesa</th><th>Tipo</th><th>Quando</th>
+              <th class="num">Valor</th><th class="num">Total</th><th></th>
+            </tr></thead>
+            <tbody>
+              ${exp.items.length ? exp.items.map((it) => {
+                const total = KDP.expenseContractTotal(it);
+                return `
+                <tr class="${it.active === false ? 'exp-off' : ''}">
+                  <td><input type="checkbox" data-exp-toggle="${esc(it.id)}" ${it.active === false ? '' : 'checked'} aria-label="Ativa" /></td>
+                  <td><strong>${esc(it.name)}</strong>${it.note ? `<div class="curr-tags exp-note">${esc(it.note)}</div>` : ''}</td>
+                  <td>${KIND_LABEL[it.kind] || it.kind}</td>
+                  <td>${esc(itemSchedule(it))}</td>
+                  <td class="num tabular">${money(it.amount)}</td>
+                  <td class="num tabular">${total == null ? '—' : money(total)}</td>
+                  <td class="num" style="white-space:nowrap">
+                    <button class="btn btn-sm" data-exp-edit="${esc(it.id)}">Editar</button>
+                    <button class="btn btn-sm btn-danger-ghost" data-exp-del="${esc(it.id)}">Excluir</button>
+                  </td>
+                </tr>`;
+              }).join('') : '<tr><td colspan="7" style="text-align:center;color:var(--text-muted)">Nenhuma despesa cadastrada.</td></tr>'}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <h3 class="panel-title">Resultado mês a mês</h3>
+            <p class="panel-subtitle">Meses com royalties guardados ou com despesas lançadas</p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr>
+              <th>Mês</th><th class="num">Receita líquida</th><th class="num">Imposto (${taxPct}%)</th>
+              <th class="num">Despesas</th><th class="num">Lucro</th>
+            </tr></thead>
+            <tbody>
+              ${pnl.rows.slice().reverse().map((r) => `
+                <tr${r.month === sel.month ? ' class="row-current"' : ''}>
+                  <td><strong>${esc(KDP.formatMonthLabel(r.month))}</strong>${r.hasData ? '' : ' <span class="curr-tags">sem royalties guardados</span>'}</td>
+                  <td class="num tabular">${money(r.revenue)}</td>
+                  <td class="num tabular" style="color:var(--danger)">${r.tax > 0 ? '-' + money(r.tax) : '—'}</td>
+                  <td class="num tabular" style="color:var(--danger)">${r.costs > 0 ? '-' + money(r.costs) : '—'}</td>
+                  <td class="num tabular val-total">${signed(r.profit)}</td>
+                </tr>`).join('')}
+            </tbody>
+            <tfoot>
+              <tr class="summary-row">
+                <td><strong>Total</strong></td>
+                <td class="num tabular">${money(pnl.totals.revenue)}</td>
+                <td class="num tabular" style="color:var(--danger)">-${money(pnl.totals.tax)}</td>
+                <td class="num tabular" style="color:var(--danger)">-${money(pnl.totals.costs)}</td>
+                <td class="num tabular val-total">${signed(pnl.totals.profit)}</td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      </div>
+    `;
+
+    // ── eventos ──
+    const commit = (next) => ctx.onChange(KDP.normalizeExpenses(next));
+    const clone = () => JSON.parse(JSON.stringify(exp));
+
+    const taxInput = root.querySelector('#expTaxRate');
+    taxInput.addEventListener('change', () => {
+      const v = KDP.parseLocaleNumber(taxInput.value);
+      if (!Number.isFinite(v) || v < 0 || v > 100) { taxInput.value = taxPct; return; }
+      const next = clone(); next.taxRate = v / 100; commit(next);
+    });
+    root.querySelector('#expTaxBase').addEventListener('change', (e) => {
+      const next = clone(); next.taxBase = e.target.value; commit(next);
+    });
+
+    const form = root.querySelector('#expForm');
+    const countField = form.querySelector('.exp-count');
+    const syncKind = () => { countField.classList.toggle('hidden', form.kind.value !== 'monthly'); };
+    form.kind.addEventListener('change', syncKind);
+
+    const openForm = (it) => {
+      form.reset();
+      form.id.value = it ? it.id : '';
+      form.name.value = it ? it.name : '';
+      form.amount.value = it ? KDP.fmtDec(it.amount, 2) : '';
+      form.kind.value = it ? it.kind : 'monthly';
+      form.count.value = it && it.count ? it.count : '';
+      form.start.value = it ? it.start : (ctx.selectedMonth || '');
+      form.note.value = it && it.note ? it.note : '';
+      syncKind();
+      form.classList.remove('hidden');
+      form.name.focus();
+    };
+    root.querySelector('#expAddBtn').addEventListener('click', () => openForm(null));
+    root.querySelector('#expCancel').addEventListener('click', () => form.classList.add('hidden'));
+
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const amount = KDP.parseLocaleNumber(form.amount.value);
+      if (!Number.isFinite(amount) || amount <= 0) { form.amount.focus(); return; }
+      if (!/^\d{4}-\d{2}$/.test(form.start.value)) { form.start.focus(); return; }
+      const next = clone();
+      const id = form.id.value || `exp_${Date.now().toString(36)}`;
+      const prev = next.items.find((i) => i.id === id);
+      const item = {
+        id,
+        name: form.name.value.trim(),
+        amount: Math.round(amount * 100) / 100,
+        kind: form.kind.value,
+        count: form.kind.value === 'monthly' && Number(form.count.value) > 0 ? Math.floor(Number(form.count.value)) : null,
+        start: form.start.value,
+        active: prev ? prev.active !== false : true,
+        note: form.note.value.trim(),
+      };
+      if (prev) Object.assign(prev, item); else next.items.push(item);
+      commit(next);
+    });
+
+    root.querySelectorAll('[data-exp-edit]').forEach((b) => b.addEventListener('click', () => {
+      openForm(exp.items.find((i) => i.id === b.dataset.expEdit));
+    }));
+    root.querySelectorAll('[data-exp-del]').forEach((b) => b.addEventListener('click', () => {
+      const it = exp.items.find((i) => i.id === b.dataset.expDel);
+      if (!it || !confirm(`Excluir a despesa "${it.name}"?`)) return;
+      const next = clone(); next.items = next.items.filter((i) => i.id !== it.id); commit(next);
+    }));
+    root.querySelectorAll('[data-exp-toggle]').forEach((c) => c.addEventListener('change', () => {
+      const next = clone();
+      const it = next.items.find((i) => i.id === c.dataset.expToggle);
+      if (it) { it.active = c.checked; commit(next); }
+    }));
+  };
+})(window);
