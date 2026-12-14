@@ -1003,3 +1003,18 @@ tfoot .summary-row td { border-top: 2px solid var(--border); font-weight: 700; }
 .works-title { margin: 26px 2px 12px; }
 .work-block .shop-table td, .work-block .shop-table th { padding-top: 8px; padding-bottom: 8px; }
 .cat-missing h4 { margin: 12px 0 4px; font-size: 13px; }
+
+/* Fator R / pró-labore */
+.fiscal-stats { grid-template-columns: repeat(5, 1fr); }
+@media (max-width: 1100px) { .fiscal-stats { grid-template-columns: repeat(2, 1fr); } }
+.neg { color: var(--danger) !important; }
+.fiscal-note { background: var(--bg-input); border: 1px solid var(--border); border-left: 3px solid var(--primary); border-radius: var(--radius-sm); padding: 11px 14px; font-size: 13px; line-height: 1.5; margin-bottom: 16px; }
+.fiscal-config { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; }
+.fiscal-config .exp-field { flex: 1 1 150px; }
+.fiscal-table { min-width: 1180px; }
+.fiscal-table .fs-paid { width: 110px; text-align: right; padding: 5px 8px; }
+.fiscal-table td .curr-tags { display: inline; }
+.fiscal-details { margin-top: 14px; font-size: 13px; line-height: 1.55; }
+.fiscal-details summary { cursor: pointer; font-weight: 600; }
+.fiscal-details li { margin: 6px 0; }
+.exp-hint.block { display: block; margin-top: 10px; }

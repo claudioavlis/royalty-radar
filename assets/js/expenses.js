@@ -18,6 +18,8 @@
     return {
       taxRate: 0.06,
       taxBase: 'net',
+      taxMode: 'simples',
+      fiscal: KDP.defaultFiscal ? KDP.defaultFiscal() : null,
       items: [
         {
           id: 'contaja-plano',
@@ -49,6 +51,9 @@
     return {
       taxRate,
       taxBase: base.taxBase === 'gross' ? 'gross' : 'net',
+      // 'simples': DAS estimado pelo painel Fator R; 'flat': percentual fixo
+      taxMode: base.taxMode === 'flat' ? 'flat' : 'simples',
+      fiscal: KDP.normalizeFiscal ? KDP.normalizeFiscal(base.fiscal) : (base.fiscal || null),
       items: Array.isArray(base.items) ? base.items.filter((i) => i && i.id) : [],
     };
   };
@@ -87,12 +92,16 @@
    * Monta a DRE simplificada por mês.
    * history: analysis.monthlyHistory ({ month, grossBrl, usTaxBrl, totalBrl })
    */
-  KDP.computeCompanyPnl = function (history, expenses) {
+  KDP.computeCompanyPnl = function (history, expenses, fiscalRows) {
     const exp = KDP.normalizeExpenses(expenses);
+    const useSimples = exp.taxMode === 'simples' && Array.isArray(fiscalRows);
+    const fiscalByMonth = {};
+    if (useSimples) for (const f of fiscalRows) fiscalByMonth[f.month] = f;
     const revenueByMonth = {};
     for (const h of history || []) revenueByMonth[h.month] = h;
 
     const monthSet = new Set(Object.keys(revenueByMonth));
+    for (const m of Object.keys(fiscalByMonth)) monthSet.add(m);
     const now = new Date();
     const currentMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
     // inclui meses com despesa até o mês atual (ou até o último mês com dados)
@@ -110,20 +119,25 @@
       const gross = h ? h.grossBrl : 0;
       const usTax = h ? h.usTaxBrl : 0;
       const taxBaseValue = exp.taxBase === 'gross' ? gross : revenue;
-      const tax = taxBaseValue * exp.taxRate;
+      const f = fiscalByMonth[month];
+      // Mês em aberto: o painel Fator R usa a projeção do mês inteiro; aqui a receita
+      // é só a já realizada, então o DAS acompanha a mesma proporção.
+      const dasScale = f && f.projected && f.revenue > 0 && h ? Math.min(1, gross / f.revenue) : 1;
+      const tax = useSimples ? (f ? f.das * dasScale : 0) : taxBaseValue * exp.taxRate;
+      const payroll = useSimples && f ? f.inss + f.irrf : 0;
       const items = exp.items
         .map((it) => ({ item: it, value: KDP.expenseAmountInMonth(it, month) }))
         .filter((x) => x.value > 0);
       const costs = items.reduce((s, x) => s + x.value, 0);
-      return { month, hasData: !!h, gross, usTax, revenue, tax, costs, items, profit: revenue - tax - costs };
+      return { month, hasData: !!h, gross, usTax, revenue, tax, payroll, prolabore: f ? f.prolabore : 0, costs, items, profit: revenue - tax - payroll - costs };
     });
 
     const totals = rows.reduce((acc, r) => {
-      acc.revenue += r.revenue; acc.tax += r.tax; acc.costs += r.costs; acc.profit += r.profit; acc.gross += r.gross;
+      acc.revenue += r.revenue; acc.tax += r.tax; acc.payroll += r.payroll; acc.costs += r.costs; acc.profit += r.profit; acc.gross += r.gross;
       return acc;
-    }, { revenue: 0, tax: 0, costs: 0, profit: 0, gross: 0 });
+    }, { revenue: 0, tax: 0, payroll: 0, costs: 0, profit: 0, gross: 0 });
 
-    return { expenses: exp, rows, totals };
+    return { expenses: exp, rows, totals, simples: useSimples };
   };
 
   // ───────────────────────── UI ─────────────────────────
@@ -148,12 +162,16 @@
     const root = ctx.root;
     if (!root) return;
     const history = (ctx.analysis && ctx.analysis.monthlyHistory) || [];
-    const pnl = KDP.computeCompanyPnl(history, ctx.expenses);
+    const exp0 = KDP.normalizeExpenses(ctx.expenses);
+    const fiscalRows = KDP.computeFiscal && exp0.taxMode === 'simples' ? KDP.computeFiscal(ctx.analysis, exp0.fiscal).rows : null;
+    const pnl = KDP.computeCompanyPnl(history, ctx.expenses, fiscalRows);
     const exp = pnl.expenses;
+    const simples = pnl.simples;
     const sel = pnl.rows.find((r) => r.month === ctx.selectedMonth) ||
-      { month: ctx.selectedMonth, revenue: 0, tax: 0, costs: 0, profit: 0, items: [] };
+      { month: ctx.selectedMonth, revenue: 0, tax: 0, payroll: 0, costs: 0, profit: 0, items: [] };
     const taxPct = String(Math.round(exp.taxRate * 10000) / 100).replace('.', ',');
     const baseLabel = exp.taxBase === 'gross' ? 'receita bruta' : 'receita líquida (após retenção EUA)';
+    const taxLabel = simples ? 'DAS (Simples)' : `Imposto (${taxPct}%)`;
     const contracted = exp.items
       .filter((i) => i.active !== false)
       .reduce((s, i) => s + (KDP.expenseContractTotal(i) || 0), 0);
@@ -163,18 +181,29 @@
         <div class="panel-header">
           <div>
             <h3 class="panel-title">Resultado da empresa — ${esc(KDP.formatMonthLabel(sel.month))}</h3>
-            <p class="panel-subtitle">Royalties do mês − imposto (${taxPct}% sobre a ${baseLabel}) − despesas da empresa</p>
+            <p class="panel-subtitle">${simples
+              ? 'Royalties líquidos do mês − DAS estimado sobre a receita bruta − INSS/IRRF do pró-labore − despesas. O pró-labore em si é seu: não entra como custo aqui.'
+              : `Royalties do mês − imposto (${taxPct}% sobre a ${baseLabel}) − despesas da empresa`}</p>
           </div>
         </div>
         <div class="mini-stats">
           <div class="mini-stat"><small>Receita líquida KDP</small><strong class="tabular">${money(sel.revenue)}</strong></div>
-          <div class="mini-stat"><small>Imposto (${taxPct}%)</small><strong class="tabular" style="color:var(--danger)">-${money(sel.tax)}</strong></div>
+          <div class="mini-stat"><small>${taxLabel}</small><strong class="tabular" style="color:var(--danger)">-${money(sel.tax)}</strong>
+            ${simples ? `<div class="curr-tags">INSS/IRRF do pró-labore: -${money(sel.payroll)}</div>` : ''}</div>
           <div class="mini-stat"><small>Despesas do mês</small><strong class="tabular" style="color:var(--danger)">-${money(sel.costs)}</strong>
             <div class="curr-tags">${sel.items.length ? sel.items.map((x) => esc(x.item.name)).join(' · ') : 'nenhuma'}</div></div>
           <div class="mini-stat"><small>Lucro do mês</small><strong class="tabular">${signed(sel.profit)}</strong></div>
         </div>
 
         <div class="exp-tax-row">
+          <label class="exp-field">
+            <span>Imposto na DRE</span>
+            <select id="expTaxMode" class="select">
+              <option value="simples" ${simples ? 'selected' : ''}>Simples Nacional (DAS do painel Fator R)</option>
+              <option value="flat" ${simples ? '' : 'selected'}>Percentual fixo</option>
+            </select>
+          </label>
+          ${simples ? '<p class="exp-hint">O DAS vem do painel “Fator R e pró-labore” abaixo, calculado sobre a receita bruta com a alíquota efetiva do anexo de cada mês.</p>' : `
           <label class="exp-field">
             <span>Imposto sobre a receita (%)</span>
             <input type="text" inputmode="decimal" id="expTaxRate" class="input tabular" value="${taxPct}" placeholder="6" />
@@ -183,10 +212,10 @@
             <span>Calcular sobre</span>
             <select id="expTaxBase" class="select">
               <option value="net" ${exp.taxBase === 'net' ? 'selected' : ''}>Receita líquida (após retenção EUA)</option>
-              <option value="gross" ${exp.taxBase === 'gross' ? 'selected' : ''}>Receita bruta</option>
+              <option value="gross" ${exp.taxBase === 'gross' ? 'selected' : ''}>Receita bruta (faturado — base do Simples)</option>
             </select>
           </label>
-          <p class="exp-hint">Simples Nacional costuma ficar em torno de 6% no início. Confirme a alíquota com a contabilidade.</p>
+          <p class="exp-hint">Percentual único sobre todos os meses. Para o cálculo com Fator R, use “Simples Nacional”.</p>`}
         </div>
       </div>
 
@@ -256,8 +285,8 @@
         <div class="table-wrap">
           <table>
             <thead><tr>
-              <th>Mês</th><th class="num">Receita líquida</th><th class="num">Imposto (${taxPct}%)</th>
-              <th class="num">Despesas</th><th class="num">Lucro</th>
+              <th>Mês</th><th class="num">Receita líquida</th><th class="num">${taxLabel}</th>
+              ${simples ? '<th class="num">INSS/IRRF pró-labore</th>' : ''}<th class="num">Despesas</th><th class="num">Lucro</th>
             </tr></thead>
             <tbody>
               ${pnl.rows.slice().reverse().map((r) => `
@@ -265,6 +294,7 @@
                   <td><strong>${esc(KDP.formatMonthLabel(r.month))}</strong>${r.hasData ? '' : ' <span class="curr-tags">sem royalties guardados</span>'}</td>
                   <td class="num tabular">${money(r.revenue)}</td>
                   <td class="num tabular" style="color:var(--danger)">${r.tax > 0 ? '-' + money(r.tax) : '—'}</td>
+                  ${simples ? `<td class="num tabular" style="color:var(--danger)">${r.payroll > 0 ? '-' + money(r.payroll) : '—'}</td>` : ''}
                   <td class="num tabular" style="color:var(--danger)">${r.costs > 0 ? '-' + money(r.costs) : '—'}</td>
                   <td class="num tabular val-total">${signed(r.profit)}</td>
                 </tr>`).join('')}
@@ -274,6 +304,7 @@
                 <td><strong>Total</strong></td>
                 <td class="num tabular">${money(pnl.totals.revenue)}</td>
                 <td class="num tabular" style="color:var(--danger)">-${money(pnl.totals.tax)}</td>
+                ${simples ? `<td class="num tabular" style="color:var(--danger)">-${money(pnl.totals.payroll)}</td>` : ''}
                 <td class="num tabular" style="color:var(--danger)">-${money(pnl.totals.costs)}</td>
                 <td class="num tabular val-total">${signed(pnl.totals.profit)}</td>
               </tr>
@@ -287,13 +318,17 @@
     const commit = (next) => ctx.onChange(KDP.normalizeExpenses(next));
     const clone = () => JSON.parse(JSON.stringify(exp));
 
+    root.querySelector('#expTaxMode').addEventListener('change', (e) => {
+      const next = clone(); next.taxMode = e.target.value; commit(next);
+    });
     const taxInput = root.querySelector('#expTaxRate');
-    taxInput.addEventListener('change', () => {
+    if (taxInput) taxInput.addEventListener('change', () => {
       const v = KDP.parseLocaleNumber(taxInput.value);
       if (!Number.isFinite(v) || v < 0 || v > 100) { taxInput.value = taxPct; return; }
       const next = clone(); next.taxRate = v / 100; commit(next);
     });
-    root.querySelector('#expTaxBase').addEventListener('change', (e) => {
+    const taxBaseSel = root.querySelector('#expTaxBase');
+    if (taxBaseSel) taxBaseSel.addEventListener('change', (e) => {
       const next = clone(); next.taxBase = e.target.value; commit(next);
     });
 

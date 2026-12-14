@@ -77,7 +77,7 @@ Cada envio também guarda **todas as abas** do Excel do KDP:
 - `users/{uid}/kdp/r_AAAA-MM` → `{ "<nome da aba>": { h: [cabeçalhos], d: índice da coluna de data, r: [linhas] } }`
 - `users/{uid}/kdp/r_misc` → abas sem coluna de data (última versão enviada)
 - `users/{uid}/kdp/covers` → capas enviadas no Catálogo: imagens soltas ou o .zip da pasta do Google Drive; casadas pelo ASIN no nome, por "Capa XX - Título" (título no idioma ou o original + idioma) ou pelo título. O app não busca nada no site da Amazon.
-- `meta.catalog` → correções de série, volume, idioma e ASIN; `meta.expenses` → despesas e imposto
+- `meta.catalog` → correções de série, volume, idioma e ASIN; `meta.expenses` → despesas, imposto (Simples com Fator R ou % fixo) e `meta.expenses.fiscal` (início da empresa, anexo, regime, meta da folha, exportação, salário mínimo, teto do INSS e pró-labore pago por mês)
 - `meta.seriesMap` → planilha de séries importada no Catálogo (`byAsin`/`byTitle` → série, nº, idioma). Ordem de prioridade: correção manual > planilha (ASIN, depois título) > título do KDP. Colunas aceitas: Livro/Nome do livro, ASIN ou ASIN/ISBN, Nome da Série ou Série (vazio, "-", "Não" ou "standalone" = livro único), Série (Sim/Não), Nº na Série, Idioma.
 
 Veja e exporte as tabelas na aba **Planilhas KDP**.

@@ -404,6 +404,23 @@
         if (!canSave()) showToast('Modo local: as despesas não ficam salvas.', true);
       },
     });
+    if (KDP.renderFiscalPanel) {
+      const exp = KDP.normalizeExpenses(state.store.meta.expenses);
+      KDP.renderFiscalPanel({
+        root: document.getElementById('fiscalRoot'),
+        analysis: state.analysis,
+        selectedMonth: state.selectedMonth,
+        fiscal: exp.fiscal,
+        onChange(nextFiscal) {
+          const cur = KDP.normalizeExpenses(state.store.meta.expenses);
+          cur.fiscal = nextFiscal;
+          state.store.meta.expenses = cur;
+          persistMetaSoon();
+          renderExpensesTab();
+          if (!canSave()) showToast('Modo local: os ajustes não ficam salvos.', true);
+        },
+      });
+    }
     if (KDP.renderInvoicePanel) {
       KDP.renderInvoicePanel({
         root: document.getElementById('invoiceRoot'),
