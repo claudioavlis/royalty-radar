@@ -346,7 +346,15 @@
       dataset: state.dataset,
       analysis: state.analysis,
       catalogMeta: state.store.meta.catalog || {},
+      seriesMap: state.store.meta.seriesMap || null,
       covers: state.store.covers || {},
+      onSeriesMapChange(map, error) {
+        if (error) { showToast(`Não consegui ler a planilha: ${error}`, true); return; }
+        if (map) state.store.meta.seriesMap = map; else delete state.store.meta.seriesMap;
+        persistMetaSoon();
+        renderCatalogTab();
+        showToast(map ? `Planilha de séries importada: ${map.count} livros.` : 'Planilha de séries removida.');
+      },
       onMetaChange(key, patch) {
         const cat = Object.assign({}, state.store.meta.catalog || {});
         if (patch) cat[key] = patch; else delete cat[key];

@@ -74,7 +74,63 @@
   const isEbookAsin = (a) => /^B0[0-9A-Z]{8}$/i.test(String(a || '').trim());
 
   /** Junta vendas + KENP em livros (chave = título sem edição + autor) */
-  function buildBooks(dataset, catalogMeta) {
+  // ── Mapa de séries importado de planilha (meta.seriesMap) ──
+  const LANG_CODES = {
+    pt: 'pt', portugues: 'pt', portuguese: 'pt', en: 'en', ingles: 'en', english: 'en',
+    es: 'es', espanhol: 'es', spanish: 'es', de: 'de', alemao: 'de', german: 'de',
+    fr: 'fr', frances: 'fr', french: 'fr', it: 'it', italiano: 'it', italian: 'it',
+  };
+  const langCode = (v) => LANG_CODES[norm(v).replace(/[^a-z]/g, '')] || null;
+  const NO_SERIES = new Set(['', '-', '—', 'nao', 'no', 'n', 'standalone', 'unico', 'livro unico', 'single', 'n/a', 'na', 'nenhuma']);
+
+  /** Lê uma planilha (linhas = arrays) e devolve { byAsin, byTitle, count } */
+  function parseSeriesSheet(rows) {
+    const H = {
+      title: /^(livro|nome do livro|titulo|title|nome)$/,
+      asin: /asin/,
+      flag: /^serie \(sim\/nao\)$|^e serie|^serie\?$/,
+      series: /^(nome da serie|serie|series|series name|nome serie)$/,
+      vol: /^(n[ºo°]? ?(na|da)? ?serie|numero|volume|vol\.?|book ?#?|livro n[ºo°]?)$/,
+      lang: /^(idioma|language|lingua)$/,
+      orig: /^obra original|^original/,
+    };
+    let hi = -1, col = {};
+    for (let i = 0; i < Math.min(rows.length, 15); i++) {
+      const c = {};
+      (rows[i] || []).forEach((cell, j) => {
+        const h = norm(cell);
+        for (const [k, rx] of Object.entries(H)) if (c[k] === undefined && rx.test(h)) { c[k] = j; break; }
+      });
+      if (c.asin !== undefined && (c.series !== undefined || c.flag !== undefined)) { hi = i; col = c; break; }
+    }
+    if (hi < 0) throw new Error('Não achei as colunas "ASIN" e "Série"/"Nome da Série" na planilha.');
+    const byAsin = {}, byTitle = {};
+    let count = 0;
+    for (const r of rows.slice(hi + 1)) {
+      if (!r) continue;
+      const get = (k) => (col[k] === undefined ? '' : String(r[col[k]] == null ? '' : r[col[k]]).trim());
+      const asin = get('asin').toUpperCase().replace(/[^0-9A-Z]/g, '');
+      const title = get('title');
+      if (!asin && !title) continue;
+      let series = get('series');
+      const flag = norm(get('flag'));
+      if (NO_SERIES.has(norm(series)) || (col.flag !== undefined && (flag === 'nao' || flag === 'no'))) series = '';
+      const volM = get('vol').match(/\d+/);
+      const e = { series, vol: volM ? Number(volM[0]) : null };
+      const lc = langCode(get('lang'));
+      if (lc) e.lang = lc;
+      if (title) e.title = title;
+      if (get('orig')) e.orig = get('orig');
+      if (asin) byAsin[asin] = e;
+      if (title) byTitle[norm(title)] = e;
+      count++;
+    }
+    if (!count) throw new Error('A planilha não tem linhas de livros.');
+    return { byAsin, byTitle, count };
+  }
+  KDP.parseSeriesSheet = parseSeriesSheet;
+
+  function buildBooks(dataset, catalogMeta, seriesMap) {
     const books = {};
     const keyOf = (title, author) => `${norm(String(title).replace(EDITION_RX, ''))}|${norm(author)}`;
     const touch = (title, author, asin) => {
@@ -93,12 +149,22 @@
     for (const s of dataset.sales) touch(s.title, s.author, s.asin);
     for (const k of dataset.kenp) touch(k.title, k.author, k.asin);
 
+    const sm = seriesMap && seriesMap.byAsin ? seriesMap : null;
     for (const b of Object.values(books)) {
       const o = (catalogMeta && catalogMeta[b.key]) || {};
-      const autoSeries = b.parsed.series;
-      b.series = o.series !== undefined ? (o.series || null) : autoSeries;
-      b.vol = o.vol !== undefined ? o.vol : b.parsed.vol;
-      b.lang = o.lang || b.parsed.lang || guessLang(b.title);
+      // ordem: correção manual > planilha de séries (ASIN, depois título) > título
+      let m = null;
+      if (sm) {
+        for (const x of b.asins) { const k = String(x).toUpperCase(); if (sm.byAsin[k]) { m = sm.byAsin[k]; break; } }
+        if (!m) m = sm.byTitle[norm(b.title)] || sm.byTitle[norm(String(b.title).replace(EDITION_RX, ''))] || null;
+      }
+      b.mapped = m;
+      b.auto = m
+        ? { series: m.series || null, vol: m.vol || null, lang: m.lang || b.parsed.lang || guessLang(b.title) }
+        : { series: b.parsed.series, vol: b.parsed.vol, lang: b.parsed.lang || guessLang(b.title) };
+      b.series = o.series !== undefined ? (o.series || null) : b.auto.series;
+      b.vol = o.vol !== undefined ? o.vol : b.auto.vol;
+      b.lang = o.lang || b.auto.lang;
       b.displayTitle = o.title || b.parsed.clean;
       b.asin = o.asin || b.ebookAsin || [...b.asins][0] || '';
       b.override = o;
@@ -106,12 +172,12 @@
     // idioma não detectado: usa o idioma mais comum do mesmo autor
     const byAuthor = {};
     for (const b of Object.values(books)) {
-      if (b.lang === 'other' || b.override.lang) continue;
+      if (b.lang === 'other' || b.override.lang || b.mapped) continue;
       const m = byAuthor[b.author] || (byAuthor[b.author] = {});
       m[b.lang] = (m[b.lang] || 0) + 1;
     }
     for (const b of Object.values(books)) {
-      if (b.lang !== 'other' || b.override.lang) continue;
+      if (b.lang !== 'other' || b.override.lang || (b.mapped && b.mapped.lang)) continue;
       const m = byAuthor[b.author];
       if (m) b.lang = Object.entries(m).sort((x, y) => y[1] - x[1])[0][0];
     }
@@ -120,6 +186,9 @@
 
   function emptyStats() {
     return { paid: 0, free: 0, pages: 0, gross: 0, net: 0 };
+  }
+  function shopAdd(b, shop) {
+    return b.shops[shop] || (b.shops[shop] = emptyStats());
   }
   function addStats(a, b) {
     a.paid += b.paid; a.free += b.free; a.pages += b.pages; a.gross += b.gross; a.net += b.net;
@@ -164,6 +233,36 @@
       </div>`;
   }
 
+  /** Série: total de todas as lojas + cada loja com % do valor */
+  function shopTable(sg) {
+    const rows = Object.entries(sg.shops).filter(([, st]) => st.paid || st.free || st.pages || st.net)
+      .sort((x, y) => y[1].net - x[1].net || (y[1].paid + y[1].free) - (x[1].paid + x[1].free));
+    if (!rows.length) return '';
+    const tot = sg.stats;
+    const pct = (v, t) => (t > 0 ? `${((v / t) * 100).toLocaleString('pt-BR', { maximumFractionDigits: 1, minimumFractionDigits: 1 })}%` : '—');
+    const line = (label, st, cls, color) => `
+      <tr class="${cls || ''}">
+        <td>${color ? `<span class="shop-dot" style="background:${color}"></span>` : ''}${label}</td>
+        <td class="num">${KDP.fmtInt(st.paid)}</td>
+        <td class="num">${KDP.fmtInt(st.free)}</td>
+        <td class="num">${KDP.fmtInt(st.paid + st.free)}</td>
+        <td class="num">${KDP.fmtInt(st.pages)}</td>
+        <td class="num">${KDP.fmtBRL(st.net)}</td>
+        <td class="num"><div class="pct-cell"><span class="pct-track"><span class="pct-bar" style="width:${tot.net > 0 ? Math.max(0, Math.min(100, (st.net / tot.net) * 100)) : 0}%;${color ? `background:${color}` : ''}"></span></span><b>${pct(st.net, tot.net)}</b></div></td>
+        <td class="num">${pct(st.pages, tot.pages)}</td>
+      </tr>`;
+    return `
+      <div class="table-wrap series-shops">
+        <table class="shop-table">
+          <thead><tr><th>Loja / país</th><th class="num">Pagos</th><th class="num">Grátis</th><th class="num">Total</th><th class="num">Páginas</th><th class="num">Valor líquido</th><th class="num">% do valor</th><th class="num">% páginas</th></tr></thead>
+          <tbody>
+            ${line("<strong>Total (todas as lojas)</strong>", tot, "row-highlight")}
+            ${rows.map(([shop, st]) => { const m = KDP.getShopMeta(shop); return line(`${esc(shop)} <small>${esc(m.label)}</small>`, st, '', m.color); }).join('')}
+          </tbody>
+        </table>
+      </div>`;
+  }
+
   function bookCard(b, covers) {
     const volTag = b.series && b.vol ? `<span class="pill pill-primary">Livro ${b.vol}</span>` : '';
     return `
@@ -185,7 +284,8 @@
     const root = ctx.root;
     if (!root || !ctx.dataset || !ctx.analysis) return;
     const a = ctx.analysis;
-    const { books, keyOf } = buildBooks(ctx.dataset, ctx.catalogMeta);
+    const { books, keyOf } = buildBooks(ctx.dataset, ctx.catalogMeta, ctx.seriesMap);
+    const smInfo = ctx.seriesMap && ctx.seriesMap.byAsin ? ctx.seriesMap : null;
     const allBooks = Object.values(books);
 
     // opções de filtro
@@ -195,20 +295,23 @@
     const langs = [...new Set(allBooks.map((b) => b.lang))];
 
     // estatísticas por livro no período/loja filtrados
-    for (const b of allBooks) b.stats = emptyStats();
+    for (const b of allBooks) { b.stats = emptyStats(); b.shops = {}; }
     for (const s of ctx.dataset.sales) {
       if (!rowPasses(s)) continue;
       const b = books[keyOf(s.title, s.author)];
       if (!b) continue;
-      if (s.isFree) b.stats.free += s.netUnits; else b.stats.paid += s.netUnits;
-      const v = a.valueSale(s); b.stats.gross += v.gross; b.stats.net += v.net;
+      const v = a.valueSale(s);
+      for (const st of [b.stats, shopAdd(b, s.marketplace)]) {
+        if (s.isFree) st.free += s.netUnits; else st.paid += s.netUnits;
+        st.gross += v.gross; st.net += v.net;
+      }
     }
     for (const k of ctx.dataset.kenp) {
       if (!rowPasses(k)) continue;
       const b = books[keyOf(k.title, k.author)];
       if (!b) continue;
-      b.stats.pages += k.pages;
-      const v = a.valueKenp(k); b.stats.gross += v.gross; b.stats.net += v.net;
+      const v = a.valueKenp(k);
+      for (const st of [b.stats, shopAdd(b, k.marketplace)]) { st.pages += k.pages; st.gross += v.gross; st.net += v.net; }
     }
 
     const q = norm(ui.search);
@@ -228,9 +331,11 @@
     for (const b of visible) {
       if (b.series) {
         const sk = `${norm(b.series)}|${norm(b.author)}`;
-        if (!seriesMap[sk]) seriesMap[sk] = { name: b.series, author: b.author, books: [], stats: emptyStats() };
-        seriesMap[sk].books.push(b);
-        addStats(seriesMap[sk].stats, b.stats);
+        if (!seriesMap[sk]) seriesMap[sk] = { name: b.series, author: b.author, books: [], stats: emptyStats(), shops: {} };
+        const sg = seriesMap[sk];
+        sg.books.push(b);
+        addStats(sg.stats, b.stats);
+        for (const [shop, st] of Object.entries(b.shops)) addStats(sg.shops[shop] || (sg.shops[shop] = emptyStats()), st);
       } else singles.push(b);
     }
     const sortVal = (st) => (ui.sort === 'pages' ? st.pages : ui.sort === 'units' ? st.paid + st.free : st.net);
@@ -246,6 +351,13 @@
           <div>
             <h3 class="panel-title">Catálogo</h3>
             <p class="panel-subtitle">${visible.length} livro(s) · ${seriesList.length} série(s) · valores líquidos em R$ (após retenção EUA)</p>
+          </div>
+          <div class="cat-import">
+            <span class="panel-subtitle">${smInfo
+              ? `Planilha de séries: <strong>${esc(smInfo.fileName || 'importada')}</strong> · ${KDP.fmtInt(smInfo.count || Object.keys(smInfo.byAsin).length)} livros · ${allBooks.filter((b) => b.mapped).length}/${allBooks.length} encontrados`
+              : 'Séries detectadas pelo título. Importe sua planilha para agrupar certo.'}</span>
+            <label class="btn btn-sm btn-primary">Importar planilha de séries<input type="file" id="seriesFile" accept=".xlsx,.xls,.csv" hidden /></label>
+            ${smInfo ? '<button class="btn btn-sm btn-danger-ghost" id="seriesClear">Remover planilha</button>' : ''}
           </div>
         </div>
         <div class="filters-bar cat-filters">
@@ -271,8 +383,10 @@
             </div>
             <div class="series-stats">${statsHtml(s.stats)}</div>
           </div>
+          ${shopTable(s)}
           <div class="book-grid">${s.books.map((b) => bookCard(b, ctx.covers)).join('')}</div>
         </section>`).join('')}
+      ${unmatchedHtml()}
 
       ${singles.length ? `
         <section class="panel">
@@ -305,6 +419,40 @@
         </form>
       </dialog>
     `;
+
+    function unmatchedHtml() {
+      if (!smInfo) return '';
+      const miss = visible.filter((b) => !b.mapped && !b.override.series);
+      if (!miss.length) return '';
+      return `<details class="panel cat-missing"><summary>${miss.length} livro(s) do relatório não estão na planilha de séries (aparecem como únicos, a não ser que o título indique a série)</summary>
+        <ul>${miss.sort((x, y) => x.title.localeCompare(y.title)).map((b) => `<li>${esc(b.title)} <small>· ${esc(b.author)} · ${esc([...b.asins].join(', '))}</small></li>`).join('')}</ul></details>`;
+    }
+
+    const fileIn = root.querySelector('#seriesFile');
+    if (fileIn) fileIn.addEventListener('change', async () => {
+      const f = fileIn.files && fileIn.files[0];
+      if (!f) return;
+      try {
+        const buf = await f.arrayBuffer();
+        const wb = /\.(csv|txt)$/i.test(f.name)
+          ? global.XLSX.read(new TextDecoder('utf-8').decode(buf).replace(/^\uFEFF/, ''), { type: 'string' })
+          : global.XLSX.read(buf, { type: 'array' });
+        let parsed = null, lastErr = null;
+        for (const name of wb.SheetNames) {
+          try { parsed = parseSeriesSheet(global.XLSX.utils.sheet_to_json(wb.Sheets[name], { header: 1, raw: false, defval: '' })); break; }
+          catch (e) { lastErr = e; }
+        }
+        if (!parsed) throw lastErr || new Error('Planilha vazia.');
+        parsed.fileName = f.name;
+        parsed.importedAt = new Date().toISOString();
+        ctx.onSeriesMapChange(parsed);
+      } catch (err) {
+        console.error(err);
+        ctx.onSeriesMapChange(undefined, err.message || String(err));
+      }
+    });
+    const clr = root.querySelector('#seriesClear');
+    if (clr) clr.addEventListener('click', () => { if (confirm('Remover a planilha de séries? Os livros voltam a ser agrupados pelo título.')) ctx.onSeriesMapChange(null); });
 
     // capas: tenta as fontes em ordem; imagem 1×1 da Amazon = sem capa
     root.querySelectorAll('.cover img').forEach((img) => {
@@ -360,11 +508,10 @@
       const t = form.title.value.trim();
       if (t && t !== b.parsed.clean) patch.title = t;
       const series = form.series.value.trim();
-      if ((series || null) !== (b.parsed.series || null)) patch.series = series;
+      if ((series || null) !== (b.auto.series || null)) patch.series = series;
       const vol = Number(form.vol.value) > 0 ? Math.floor(Number(form.vol.value)) : null;
-      if (vol !== (b.parsed.vol || null)) patch.vol = vol;
-      const autoLang = b.parsed.lang || guessLang(b.title);
-      if (form.lang.value !== autoLang) patch.lang = form.lang.value;
+      if (vol !== (b.auto.vol || null)) patch.vol = vol;
+      if (form.lang.value !== b.auto.lang) patch.lang = form.lang.value;
       const asin = form.asin.value.trim().toUpperCase();
       if (asin && asin !== (b.ebookAsin || '')) patch.asin = asin;
       const file = form.cover.files && form.cover.files[0];
@@ -394,5 +541,5 @@
     });
   }
 
-  KDP._catalogInternals = { parseTitle, guessLang };
+  KDP._catalogInternals = { parseTitle, guessLang, parseSeriesSheet };
 })(window);
