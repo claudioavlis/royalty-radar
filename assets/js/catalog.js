@@ -368,7 +368,7 @@
             <span class="panel-subtitle">${smInfo
               ? `Planilha de séries: <strong>${esc(smInfo.fileName || 'importada')}</strong> · ${KDP.fmtInt(smInfo.count || Object.keys(smInfo.byAsin).length)} livros · ${allBooks.filter((b) => b.mapped).length}/${allBooks.length} encontrados`
               : 'Séries detectadas pelo título. Importe sua planilha para agrupar certo.'}</span>
-            <label class="btn btn-sm" title="Várias imagens de uma vez. O nome do arquivo deve ter o ASIN (ex.: B0HMV1JPNC.jpg) ou o título do livro.">Enviar capas<input type="file" id="coverFiles" accept="image/*" multiple hidden /></label>
+            <label class="btn btn-sm" title="Imagens soltas ou o .zip baixado da sua pasta do Google Drive. Reconhece o ASIN no nome, &quot;Capa DE - Título.jpg&quot; ou o título do livro.">Enviar capas (imagens ou .zip)<input type="file" id="coverFiles" accept="image/*,.zip" multiple hidden /></label>
             <label class="btn btn-sm btn-primary">Importar planilha de séries<input type="file" id="seriesFile" accept=".xlsx,.xls,.csv" hidden /></label>
             ${smInfo ? '<button class="btn btn-sm btn-danger-ghost" id="seriesClear">Remover planilha</button>' : ''}
           </div>
@@ -400,6 +400,7 @@
           <div class="book-grid">${s.books.map((b) => bookCard(b, ctx.covers)).join('')}</div>
         </section>`).join('')}
       ${unmatchedHtml()}
+      ${coverReportHtml()}
 
       ${works.length ? `
         <div class="works-title"><h3 class="panel-title">Livros únicos</h3><p class="panel-subtitle">${singles.length} edição(ões) em ${works.length} obra(s) · cada obra com o original e as traduções, da mais rentável para a menos</p></div>
@@ -443,6 +444,14 @@
       </dialog>
     `;
 
+    function coverReportHtml() {
+      const r = KDP._coverReport;
+      if (!r) return '';
+      return `<details class="panel cat-missing" open><summary>Capas: ${r.applied} aplicada(s) de ${r.images} imagem(ns) lida(s) · ${r.missed.length} imagem(ns) sem livro · ${r.without.length} livro(s) ainda sem capa</summary>
+        ${r.missed.length ? `<h4>Imagens que não reconheci</h4><ul>${r.missed.slice(0, 300).map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
+        ${r.without.length ? `<h4>Livros ainda sem capa</h4><ul>${r.without.slice(0, 400).map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
+        <p class="panel-subtitle">Dica: renomeie a imagem para o ASIN do livro (ex.: B0HMV1JPNC.jpg) ou para "Capa DE - Título" e envie de novo.</p></details>`;
+    }
     function unmatchedHtml() {
       if (!smInfo) return '';
       const miss = visible.filter((b) => !b.mapped && !b.override.series);
@@ -451,27 +460,43 @@
         <ul>${miss.sort((x, y) => x.title.localeCompare(y.title)).map((b) => `<li>${esc(b.title)} <small>· ${esc(b.author)} · ${esc([...b.asins].join(', '))}</small></li>`).join('')}</ul></details>`;
     }
 
-    // capas em lote: casa pelo ASIN no nome do arquivo, senão pelo título
+    // capas em lote (imagens soltas ou o .zip que o Google Drive gera ao baixar uma pasta)
     const coverIn = root.querySelector('#coverFiles');
     if (coverIn) coverIn.addEventListener('change', async () => {
       const files = [...(coverIn.files || [])];
+      coverIn.value = '';
       if (!files.length) return;
-      const byAsin = {}, byTitle = {};
-      for (const b of allBooks) {
-        for (const x of b.asins) byAsin[String(x).toUpperCase()] = b;
-        if (b.asin) byAsin[String(b.asin).toUpperCase()] = b;
-        byTitle[norm(b.title).replace(/[^a-z0-9]+/g, ' ').trim()] = b;
-        byTitle[norm(b.displayTitle).replace(/[^a-z0-9]+/g, ' ').trim()] = b;
+      ctx.onBusy && ctx.onBusy('Lendo capas…');
+      try {
+        const entries = [];
+        for (const f of files) {
+          if (/\.zip$/i.test(f.name)) entries.push(...(await zipImageEntries(f)));
+          else if (/^image\//.test(f.type) || IMG_RX.test(f.name)) entries.push({ name: f.name, blob: () => Promise.resolve(f) });
+        }
+        const matcher = coverMatcher(allBooks);
+        const best = {}; // key -> { rank, entry }
+        const missed = [];
+        for (const e of entries) {
+          const m = matcher(e.name);
+          if (!m) { missed.push(e.name.split('/').pop()); continue; }
+          const cur = best[m.book.key];
+          if (!cur || m.rank < cur.rank) best[m.book.key] = { rank: m.rank, entry: e };
+        }
+        const found = {};
+        let done = 0;
+        for (const [key, { entry }] of Object.entries(best)) {
+          try { found[key] = await resizeImage(await entry.blob(), 300); } catch (err) { missed.push(entry.name.split('/').pop()); }
+          if (++done % 10 === 0 && ctx.onBusy) ctx.onBusy(`Preparando capas… ${done}/${Object.keys(best).length}`);
+        }
+        const without = allBooks.filter((b) => !found[b.key] && !(ctx.covers && ctx.covers[b.key])).map((b) => `${b.title} (${LANGS[b.lang] || b.lang})`);
+        KDP._coverReport = { applied: Object.keys(found).length, images: entries.length, missed, without };
+        ctx.onCoversBulk(found, missed);
+      } catch (err) {
+        console.error(err);
+        ctx.onCoversBulk({}, [`Erro: ${err.message || err}`]);
+      } finally {
+        ctx.onBusy && ctx.onBusy(null);
       }
-      const found = {}, missed = [];
-      for (const f of files) {
-        const base = f.name.replace(/\.[^.]+$/, '');
-        const asinM = base.toUpperCase().match(/\b(B0[0-9A-Z]{8}|97[89]\d{10})\b/);
-        const b = (asinM && byAsin[asinM[1]]) || byTitle[norm(base).replace(/[^a-z0-9]+/g, ' ').trim()];
-        if (!b) { missed.push(f.name); continue; }
-        try { found[b.key] = await resizeImage(f, 300); } catch (e) { missed.push(f.name); }
-      }
-      ctx.onCoversBulk(found, missed);
     });
 
     const fileIn = root.querySelector('#seriesFile');
@@ -568,6 +593,142 @@
       }
     });
   };
+
+  const IMG_RX = /\.(jpe?g|png|webp|gif)$/i;
+
+  /** Lê o índice de um .zip e devolve só as imagens, descompactando sob demanda. */
+  async function zipImageEntries(file) {
+    const tailLen = Math.min(file.size, 65557);
+    const tail = new DataView(await file.slice(file.size - tailLen).arrayBuffer());
+    let eocd = -1;
+    for (let i = tailLen - 22; i >= 0; i--) if (tail.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    if (eocd < 0) throw new Error(`${file.name} não parece um .zip válido`);
+    let count = tail.getUint16(eocd + 10, true);
+    let cdSize = tail.getUint32(eocd + 12, true);
+    let cdOff = tail.getUint32(eocd + 16, true);
+    if (cdOff === 0xffffffff || count === 0xffff) {
+      // ZIP64
+      const loc = eocd - 20;
+      if (loc >= 0 && tail.getUint32(loc, true) === 0x07064b50) {
+        const z64off = Number(tail.getBigUint64(loc + 8, true));
+        const z = new DataView(await file.slice(z64off, z64off + 56).arrayBuffer());
+        count = Number(z.getBigUint64(32, true)); cdSize = Number(z.getBigUint64(40, true)); cdOff = Number(z.getBigUint64(48, true));
+      }
+    }
+    const cd = new DataView(await file.slice(cdOff, cdOff + cdSize).arrayBuffer());
+    const dec = new TextDecoder('utf-8');
+    const out = [];
+    let p = 0;
+    for (let n = 0; n < count && p + 46 <= cd.byteLength; n++) {
+      if (cd.getUint32(p, true) !== 0x02014b50) break;
+      const method = cd.getUint16(p + 10, true);
+      let csize = cd.getUint32(p + 20, true);
+      const nameLen = cd.getUint16(p + 28, true), extraLen = cd.getUint16(p + 30, true), commLen = cd.getUint16(p + 32, true);
+      let off = cd.getUint32(p + 42, true);
+      const name = dec.decode(new Uint8Array(cd.buffer, cd.byteOffset + p + 46, nameLen));
+      // ZIP64 extra field
+      let q = p + 46 + nameLen; const qEnd = q + extraLen;
+      while (q + 4 <= qEnd) {
+        const id = cd.getUint16(q, true), sz = cd.getUint16(q + 2, true);
+        if (id === 0x0001) {
+          let r = q + 4;
+          if (cd.getUint32(p + 24, true) === 0xffffffff) r += 8;
+          if (csize === 0xffffffff) { csize = Number(cd.getBigUint64(r, true)); r += 8; }
+          if (off === 0xffffffff) off = Number(cd.getBigUint64(r, true));
+        }
+        q += 4 + sz;
+      }
+      p += 46 + nameLen + extraLen + commLen;
+      if (!IMG_RX.test(name) || /(^|\/)__MACOSX\//.test(name)) continue;
+      out.push({
+        name,
+        blob: async () => {
+          const lh = new DataView(await file.slice(off, off + 30).arrayBuffer());
+          const start = off + 30 + lh.getUint16(26, true) + lh.getUint16(28, true);
+          const raw = file.slice(start, start + csize);
+          const type = /png$/i.test(name) ? 'image/png' : /webp$/i.test(name) ? 'image/webp' : 'image/jpeg';
+          if (method === 0) return new Blob([raw], { type });
+          if (method !== 8 || typeof DecompressionStream === 'undefined') throw new Error('compressão não suportada');
+          const stream = raw.stream().pipeThrough(new DecompressionStream('deflate-raw'));
+          return new Blob([await new Response(stream).arrayBuffer()], { type });
+        },
+      });
+    }
+    return out;
+  }
+
+  /** Semelhança de títulos (coeficiente de Dice sobre pares de letras) */
+  function dice(a, b) {
+    if (a === b) return 1;
+    if (a.length < 2 || b.length < 2) return 0;
+    const m = new Map();
+    for (let i = 0; i < a.length - 1; i++) { const g = a.slice(i, i + 2); m.set(g, (m.get(g) || 0) + 1); }
+    let hit = 0;
+    for (let i = 0; i < b.length - 1; i++) { const g = b.slice(i, i + 2); const c = m.get(g); if (c) { hit++; m.set(g, c - 1); } }
+    return (2 * hit) / (a.length + b.length - 2);
+  }
+
+  /**
+   * Liga o nome de um arquivo de capa a um livro. Entende:
+   *  - ASIN no nome (B0XXXXXXXX.jpg)
+   *  - "Capa DE - Título.jpg" / "Capa PT (alternativa) - Título.png" (título no idioma ou o original)
+   *  - "Titulo-Cover-ES.jpg" e o título puro.
+   */
+  function coverMatcher(books) {
+    const T = (x) => norm(x).replace(/[^a-z0-9]+/g, ' ').trim();
+    const byAsin = {}, byTitle = new Map(), families = new Map();
+    const push = (map, k, b) => { if (!k) return; if (!map.has(k)) map.set(k, new Set()); map.get(k).add(b); };
+    for (const b of books) {
+      for (const x of b.asins) byAsin[String(x).toUpperCase()] = b;
+      if (b.asin) byAsin[String(b.asin).toUpperCase()] = b;
+      push(byTitle, T(b.title), b); push(byTitle, T(b.displayTitle), b);
+      const o = T(b.orig);
+      push(families, o, b);
+      push(byTitle, o, null); // o título original também é um nome válido
+    }
+    const famOf = (t) => {
+      const fams = new Set();
+      for (const b of byTitle.get(t) || []) if (b) fams.add(T(b.orig));
+      if (families.has(t)) fams.add(t);
+      return fams;
+    };
+    const pick = (t, lang) => {
+      const direct = [...(byTitle.get(t) || [])].filter(Boolean);
+      const dl = lang ? direct.filter((b) => b.lang === lang) : direct;
+      if (dl.length === 1) return dl[0];
+      if (!lang && direct.length === 1) return direct[0];
+      if (lang) {
+        const cand = new Set();
+        for (const f of famOf(t)) for (const b of families.get(f) || []) if (b.lang === lang) cand.add(b);
+        if (cand.size === 1) return [...cand][0];
+        if (cand.size > 1) { const orig = [...cand].filter((b) => b.isOriginal); if (orig.length === 1) return orig[0]; }
+      }
+      return null;
+    };
+    const keys = [...byTitle.keys()];
+    return (path) => {
+      const base = path.split('/').pop().replace(/\.[^.]+$/, '');
+      const asinM = base.toUpperCase().match(/(B0[0-9A-Z]{8}|97[89]\d{10})/);
+      if (asinM && byAsin[asinM[1]]) return { book: byAsin[asinM[1]], rank: 0 };
+      let lang = null, alt = false, title = base;
+      const n = norm(base);
+      let m = n.match(/^capa\s+(pt|en|es|de|fr|it)\b\s*(\(([^)]*)\))?\s*-\s*(.+)$/);
+      if (m) { lang = m[1]; alt = !!m[2]; title = m[4]; }
+      else if ((m = n.match(/^(.+?)[\s_-]+(?:kdp[\s_-]+)?cover[\s_-]+(pt|en|es|de|fr|it)\b/))) { title = m[1]; lang = m[2]; }
+      else title = n.replace(/^capa\s*(-\s*)?/, '').replace(/[\s_-]*(kdp[\s_-]*)?(full[\s_-]*)?cover.*$/, '');
+      title = title.replace(/\((kdp )?v\d+\)/g, '');
+      const t = T(title);
+      let b = pick(t, lang);
+      if (!b && t.length >= 6) {
+        let bestK = null, bestS = 0;
+        for (const k of keys) { const sc = dice(t, k); if (sc > bestS) { bestS = sc; bestK = k; } }
+        if (bestS >= 0.86) b = pick(bestK, lang);
+      }
+      if (!b) return null;
+      return { book: b, rank: (alt ? 2 : 1) + (/anterior|old|antig/.test(n) ? 1 : 0) };
+    };
+  }
+  KDP._coverMatcher = coverMatcher;
 
   function resizeImage(file, maxW) {
     return new Promise((resolve, reject) => {

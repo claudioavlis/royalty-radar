@@ -362,6 +362,7 @@
         persistMetaSoon();
         renderCatalogTab();
       },
+      onBusy(text) { setBusy(text); },
       onCoversBulk(found, missed) {
         const n = Object.keys(found).length;
         if (n) {
@@ -370,7 +371,8 @@
           persist({ covers });
           renderCatalogTab();
         }
-        showToast(`${n} capa(s) salva(s).${missed.length ? ` Sem livro correspondente: ${missed.slice(0, 5).join(', ')}${missed.length > 5 ? '…' : ''}` : ''}`, !n);
+        showToast(`${n} capa(s) salva(s).${missed.length ? ` ${missed.length} imagem(ns) sem livro — veja o resumo no Catálogo.` : ''}`, !n);
+        if (!n) renderCatalogTab();
       },
       onCoverChange(key, dataUrl) {
         const covers = Object.assign({}, state.store.covers || {});

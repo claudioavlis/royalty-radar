@@ -1002,3 +1002,4 @@ tfoot .summary-row td { border-top: 2px solid var(--border); font-weight: 700; }
 [data-theme="light"] .pill-danger { color: #be123c; }
 .works-title { margin: 26px 2px 12px; }
 .work-block .shop-table td, .work-block .shop-table th { padding-top: 8px; padding-bottom: 8px; }
+.cat-missing h4 { margin: 12px 0 4px; font-size: 13px; }
