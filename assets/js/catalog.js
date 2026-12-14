@@ -5,7 +5,7 @@
   // ═══════════════════════════════════════════════════
   // Catálogo: livros com capa, agrupados por série, com filtros.
   // Série, volume e idioma são detectados pelo título e podem ser corrigidos
-  // (meta.catalog). Capas vêm da Amazon pelo ASIN ou de upload (doc "covers").
+  // (meta.catalog). Capas: só as enviadas pelo usuário (doc "covers"); nada é buscado no site da Amazon.
   // ═══════════════════════════════════════════════════
 
   const LANGS = { pt: 'Português', en: 'Inglês', es: 'Espanhol', de: 'Alemão', fr: 'Francês', it: 'Italiano', other: 'Outro' };
@@ -206,18 +206,10 @@
     return true;
   }
 
-  function coverSources(asin) {
-    if (!asin || !isEbookAsin(asin)) return [];
-    return [
-      `https://m.media-amazon.com/images/P/${asin}.01._SCLZZZZZZZ_SX400_.jpg`,
-      `https://images-na.ssl-images-amazon.com/images/P/${asin}.01._SCLZZZZZZZ_.jpg`,
-      `https://images-na.ssl-images-amazon.com/images/P/${asin}.01.LZZZZZZZ.jpg`,
-    ];
-  }
-
   function coverHtml(b, covers) {
     const custom = covers && covers[b.key];
-    const srcs = custom ? [custom] : coverSources(b.asin);
+    // Só capas enviadas por você. Nada é buscado no site da Amazon (Condições de Uso).
+    const srcs = custom ? [custom] : [];
     const hue = [...b.key].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7);
     return `
       <div class="cover" style="--h:${hue}">
@@ -376,6 +368,7 @@
             <span class="panel-subtitle">${smInfo
               ? `Planilha de séries: <strong>${esc(smInfo.fileName || 'importada')}</strong> · ${KDP.fmtInt(smInfo.count || Object.keys(smInfo.byAsin).length)} livros · ${allBooks.filter((b) => b.mapped).length}/${allBooks.length} encontrados`
               : 'Séries detectadas pelo título. Importe sua planilha para agrupar certo.'}</span>
+            <label class="btn btn-sm" title="Várias imagens de uma vez. O nome do arquivo deve ter o ASIN (ex.: B0HMV1JPNC.jpg) ou o título do livro.">Enviar capas<input type="file" id="coverFiles" accept="image/*" multiple hidden /></label>
             <label class="btn btn-sm btn-primary">Importar planilha de séries<input type="file" id="seriesFile" accept=".xlsx,.xls,.csv" hidden /></label>
             ${smInfo ? '<button class="btn btn-sm btn-danger-ghost" id="seriesClear">Remover planilha</button>' : ''}
           </div>
@@ -437,10 +430,10 @@
             <label class="exp-field"><span>Nº na série</span><input class="input" name="vol" type="number" min="1" step="1" /></label>
             <label class="exp-field"><span>Idioma</span><select class="select" name="lang">${Object.entries(LANGS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></label>
           </div>
-          <label class="exp-field"><span>ASIN do eBook (para a capa)</span><input class="input" name="asin" maxlength="12" /></label>
+          <label class="exp-field"><span>ASIN do eBook</span><input class="input" name="asin" maxlength="12" /></label>
           <label class="exp-field"><span>Capa própria (imagem)</span><input class="input" name="cover" type="file" accept="image/*" /></label>
           <div class="bf-actions">
-            <button type="button" class="btn btn-sm btn-danger-ghost" id="bookResetCover">Usar capa da Amazon</button>
+            <button type="button" class="btn btn-sm btn-danger-ghost" id="bookResetCover">Remover capa</button>
             <button type="button" class="btn btn-sm" id="bookResetAuto">Restaurar automático</button>
             <span style="flex:1"></span>
             <button type="button" class="btn btn-sm" id="bookCancel">Cancelar</button>
@@ -457,6 +450,29 @@
       return `<details class="panel cat-missing"><summary>${miss.length} livro(s) do relatório não estão na planilha de séries (aparecem como únicos, a não ser que o título indique a série)</summary>
         <ul>${miss.sort((x, y) => x.title.localeCompare(y.title)).map((b) => `<li>${esc(b.title)} <small>· ${esc(b.author)} · ${esc([...b.asins].join(', '))}</small></li>`).join('')}</ul></details>`;
     }
+
+    // capas em lote: casa pelo ASIN no nome do arquivo, senão pelo título
+    const coverIn = root.querySelector('#coverFiles');
+    if (coverIn) coverIn.addEventListener('change', async () => {
+      const files = [...(coverIn.files || [])];
+      if (!files.length) return;
+      const byAsin = {}, byTitle = {};
+      for (const b of allBooks) {
+        for (const x of b.asins) byAsin[String(x).toUpperCase()] = b;
+        if (b.asin) byAsin[String(b.asin).toUpperCase()] = b;
+        byTitle[norm(b.title).replace(/[^a-z0-9]+/g, ' ').trim()] = b;
+        byTitle[norm(b.displayTitle).replace(/[^a-z0-9]+/g, ' ').trim()] = b;
+      }
+      const found = {}, missed = [];
+      for (const f of files) {
+        const base = f.name.replace(/\.[^.]+$/, '');
+        const asinM = base.toUpperCase().match(/\b(B0[0-9A-Z]{8}|97[89]\d{10})\b/);
+        const b = (asinM && byAsin[asinM[1]]) || byTitle[norm(base).replace(/[^a-z0-9]+/g, ' ').trim()];
+        if (!b) { missed.push(f.name); continue; }
+        try { found[b.key] = await resizeImage(f, 300); } catch (e) { missed.push(f.name); }
+      }
+      ctx.onCoversBulk(found, missed);
+    });
 
     const fileIn = root.querySelector('#seriesFile');
     if (fileIn) fileIn.addEventListener('change', async () => {

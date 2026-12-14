@@ -362,13 +362,23 @@
         persistMetaSoon();
         renderCatalogTab();
       },
+      onCoversBulk(found, missed) {
+        const n = Object.keys(found).length;
+        if (n) {
+          const covers = Object.assign({}, state.store.covers || {}, found);
+          state.store.covers = covers;
+          persist({ covers });
+          renderCatalogTab();
+        }
+        showToast(`${n} capa(s) salva(s).${missed.length ? ` Sem livro correspondente: ${missed.slice(0, 5).join(', ')}${missed.length > 5 ? '…' : ''}` : ''}`, !n);
+      },
       onCoverChange(key, dataUrl) {
         const covers = Object.assign({}, state.store.covers || {});
         if (dataUrl) covers[key] = dataUrl; else delete covers[key];
         state.store.covers = covers;
         persist({ covers });
         renderCatalogTab();
-        showToast(dataUrl ? 'Capa salva.' : 'Voltando à capa da Amazon.');
+        showToast(dataUrl ? 'Capa salva.' : 'Capa removida.');
       },
     });
   }
