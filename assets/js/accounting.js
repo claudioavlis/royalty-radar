@@ -55,8 +55,13 @@
       c.shops.push(r.shop);
       c.paid += r.paid; c.free += r.free; c.royalty += r.royalty; c.pages += r.pages; c.kenpLocal += r.kenpLocal;
     }
+    // A aba Resumo só é o valor final quando o mês está fechado (já inclui o KENP).
+    // Em mês aberto ela traz só os royalties de vendas — usar ela cortava o KENP.
     const summary = dataset.summaryByMonth && dataset.summaryByMonth[month];
-    const official = summary ? summary.royaltiesByCurrency || {} : null;
+    const cal = analysis.autoCalibration;
+    const isClosed = !!(summary && cal && cal.closedMonthKeys && cal.closedMonthKeys.has(month));
+    const official = isClosed ? summary.royaltiesByCurrency || {} : null;
+    const partialSummary = !!summary && !isClosed;
     if (official) for (const cur of Object.keys(official)) if (!byCur[cur]) byCur[cur] = { currency: cur, shops: [], paid: 0, free: 0, royalty: 0, pages: 0, kenpLocal: 0 };
 
     const fx = analysis.monthFx(month);
@@ -69,7 +74,7 @@
       return Object.assign(c, { estimate, official: off, value, withheld, net: value - withheld, fx: fx[c.currency] || 1, brl: (value - withheld) * (fx[c.currency] || 1) });
     }).sort((a, b) => b.brl - a.brl);
 
-    return { month, shops, currencies, hasOfficial: !!official, usTaxRate };
+    return { month, shops, currencies, hasOfficial: !!official, partialSummary, usTaxRate };
   };
 
   KDP.renderInvoicePanel = function (ctx) {
@@ -81,6 +86,8 @@
     const label = KDP.formatMonthLabel(month);
     const taxPct = Math.round(d.usTaxRate * 100);
     const totalBrl = d.currencies.reduce((s, c) => s + c.brl, 0);
+    const hist = (ctx.analysis.monthlyHistory || []).find((h) => h.month === month);
+    const monthNet = hist && Number.isFinite(hist.totalBrl) ? hist.totalBrl : null;
 
     root.innerHTML = `
       <div class="panel">
@@ -89,7 +96,7 @@
             <h3 class="panel-title">Royalties por moeda — ${esc(label)} (para invoice)</h3>
             <p class="panel-subtitle">${d.hasOfficial
               ? 'Mês fechado: <strong>valor oficial</strong> da aba Resumo do KDP em cada moeda.'
-              : 'Mês aberto: livros (valor exato) + KENP <strong>estimado</strong> na moeda de cada loja. O valor final sai na aba Resumo quando o mês fechar.'}</p>
+              : 'Mês aberto: livros (valor exato) + KENP <strong>estimado</strong> na moeda de cada loja. O valor final sai na aba Resumo quando o mês fechar.'}${d.partialSummary ? ' A aba Resumo deste mês ainda é parcial (só vendas, sem KENP), por isso não é usada.' : ''}</p>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             <button class="btn btn-sm" id="invCopy">Copiar tabela</button>
@@ -123,7 +130,9 @@
             <tfoot><tr class="summary-row">
               <td colspan="10"><strong>Total em reais</strong> <span class="curr-tags">${taxPct ? `retenção EUA de ${taxPct}% aplicada sobre USD da Amazon.com` : ''}</span></td>
               <td class="num tabular val-total">${KDP.fmtBRL(totalBrl)}</td>
-            </tr></tfoot>
+            </tr>
+            ${monthNet != null ? `<tr class="row-subtle"><td colspan="10">Faturamento líquido do mês no painel ${Math.abs(totalBrl - monthNet) <= Math.max(1, monthNet * 0.01) ? '<span class="pill pill-kenp">✓ confere</span>' : '<span class="pill pill-danger">diferença — confira câmbio/calibração</span>'}</td><td class="num tabular">${KDP.fmtBRL(monthNet)}</td></tr>` : ''}
+            </tfoot>
           </table>
         </div>
 

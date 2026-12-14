@@ -93,6 +93,7 @@
       vol: /^(n[ºo°]? ?(na|da)? ?serie|numero|volume|vol\.?|book ?#?|livro n[ºo°]?)$/,
       lang: /^(idioma|language|lingua)$/,
       orig: /^obra original|^original/,
+      tipo: /^tipo$|^original ou traducao/,
     };
     let hi = -1, col = {};
     for (let i = 0; i < Math.min(rows.length, 15); i++) {
@@ -121,6 +122,7 @@
       if (lc) e.lang = lc;
       if (title) e.title = title;
       if (get('orig')) e.orig = get('orig');
+      if (/^orig/.test(norm(get('tipo')))) e.original = true;
       if (asin) byAsin[asin] = e;
       if (title) byTitle[norm(title)] = e;
       count++;
@@ -159,6 +161,8 @@
         if (!m) m = sm.byTitle[norm(b.title)] || sm.byTitle[norm(String(b.title).replace(EDITION_RX, ''))] || null;
       }
       b.mapped = m;
+      b.orig = (m && m.orig) || b.parsed.clean || b.title;
+      b.isOriginal = m ? !!(m.original || norm(m.orig || '') === norm(b.title) || !m.orig) : true;
       b.auto = m
         ? { series: m.series || null, vol: m.vol || null, lang: m.lang || b.parsed.lang || guessLang(b.title) }
         : { series: b.parsed.series, vol: b.parsed.vol, lang: b.parsed.lang || guessLang(b.title) };
@@ -264,7 +268,8 @@
   }
 
   function bookCard(b, covers) {
-    const volTag = b.series && b.vol ? `<span class="pill pill-primary">Livro ${b.vol}</span>` : '';
+    const volTag = (b.series && b.vol ? `<span class="pill pill-primary">Livro ${b.vol}</span>` : '')
+      + (b.mapped ? (b.isOriginal ? ' <span class="pill pill-kenp">Original</span>' : ' <span class="pill pill-free">Tradução</span>') : '');
     return `
       <article class="book-card" data-book="${esc(b.key)}">
         ${coverHtml(b, covers)}
@@ -340,8 +345,23 @@
     }
     const sortVal = (st) => (ui.sort === 'pages' ? st.pages : ui.sort === 'units' ? st.paid + st.free : st.net);
     const seriesList = Object.values(seriesMap).sort((x, y) => sortVal(y.stats) - sortVal(x.stats));
-    seriesList.forEach((s) => s.books.sort((x, y) => (x.vol || 99) - (y.vol || 99) || x.displayTitle.localeCompare(y.displayTitle)));
-    singles.sort((x, y) => sortVal(y.stats) - sortVal(x.stats));
+    seriesList.forEach((s) => s.books.sort((x, y) => (x.vol || 99) - (y.vol || 99) || (y.isOriginal - x.isOriginal) || sortVal(y.stats) - sortVal(x.stats) || x.displayTitle.localeCompare(y.displayTitle)));
+    const editionSort = (x, y) => (y.isOriginal - x.isOriginal) || sortVal(y.stats) - sortVal(x.stats) || x.displayTitle.localeCompare(y.displayTitle);
+    // livros únicos: agrupados por obra (original + traduções), mais rentável primeiro
+    const worksMap = {};
+    for (const b of singles) {
+      const wk = `${norm(b.orig)}|${norm(b.author)}`;
+      const w = worksMap[wk] || (worksMap[wk] = { name: b.orig, author: b.author, books: [], stats: emptyStats(), shops: {} });
+      w.books.push(b);
+      addStats(w.stats, b.stats);
+      for (const [shop, st] of Object.entries(b.shops)) addStats(w.shops[shop] || (w.shops[shop] = emptyStats()), st);
+    }
+    const works = Object.values(worksMap).sort((x, y) => sortVal(y.stats) - sortVal(x.stats));
+    works.forEach((w) => {
+      w.books.sort(editionSort);
+      const o = w.books.find((b) => b.isOriginal);
+      if (o) w.name = o.displayTitle;
+    });
     const total = visible.reduce((acc, b) => addStats(acc, b.stats), emptyStats());
 
     const opt = (v, label, cur) => `<option value="${esc(v)}" ${cur === v ? 'selected' : ''}>${esc(label)}</option>`;
@@ -388,11 +408,21 @@
         </section>`).join('')}
       ${unmatchedHtml()}
 
-      ${singles.length ? `
-        <section class="panel">
-          <div class="panel-header"><div><h3 class="panel-title">Livros únicos</h3><p class="panel-subtitle">${singles.length} livro(s) fora de série</p></div></div>
-          <div class="book-grid">${singles.map((b) => bookCard(b, ctx.covers)).join('')}</div>
-        </section>` : ''}
+      ${works.length ? `
+        <div class="works-title"><h3 class="panel-title">Livros únicos</h3><p class="panel-subtitle">${singles.length} edição(ões) em ${works.length} obra(s) · cada obra com o original e as traduções, da mais rentável para a menos</p></div>
+        ${works.map((w, i) => `
+        <section class="panel series-block work-block">
+          <div class="series-head">
+            <div>
+              <span class="pill pill-ebook">#${i + 1} · Livro único · ${w.books.length} ${w.books.length === 1 ? 'edição' : 'edições'}</span>
+              <h3 class="panel-title">${esc(w.name)}</h3>
+              <p class="panel-subtitle">${esc(w.author)} · ${[...new Set(w.books.map((b) => LANGS[b.lang] || b.lang))].join(', ')}</p>
+            </div>
+            <div class="series-stats">${statsHtml(w.stats)}</div>
+          </div>
+          ${shopTable(w)}
+          <div class="book-grid">${w.books.map((b) => bookCard(b, ctx.covers)).join('')}</div>
+        </section>`).join('')}` : ''}
 
       ${!visible.length ? '<div class="panel"><div class="empty-note">Nenhum livro com esses filtros.</div></div>' : ''}
 

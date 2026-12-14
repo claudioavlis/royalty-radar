@@ -998,3 +998,7 @@ tfoot .summary-row td { border-top: 2px solid var(--border); font-weight: 700; }
 .cat-missing ul { margin: 10px 0 0; padding-left: 18px; columns: 2; font-size: 13px; }
 .cat-missing small { color: var(--text-muted); }
 @media (max-width: 700px) { .cat-missing ul { columns: 1; } .cat-import { justify-content: flex-start; } }
+.pill-danger { background: color-mix(in srgb, #f43f5e 16%, transparent); color: #fb7185; }
+[data-theme="light"] .pill-danger { color: #be123c; }
+.works-title { margin: 26px 2px 12px; }
+.work-block .shop-table td, .work-block .shop-table th { padding-top: 8px; padding-bottom: 8px; }
