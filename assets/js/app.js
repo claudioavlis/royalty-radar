@@ -3,7 +3,7 @@
   const KDP = (global.KDPAnalytics = global.KDPAnalytics || {});
 
   const THEME_KEY = 'kdp_theme';
-  const DEFAULT_PREFS = { applyUsTax: true, usTaxRate: 0.30, manualUsdByMonth: {}, kdpDashboardOverrides: {} };
+  const DEFAULT_PREFS = { applyUsTax: true, usTaxRate: 0.30, manualUsdByMonth: {}, kdpDashboardOverrides: {}, kenpMode: 'latest', manualKenpRates: {} };
 
   const state = {
     store: KDP.emptyStore(),   // dados guardados (nuvem): { meta, months }
@@ -21,6 +21,8 @@
     usTaxRate: 0.30,           // 30% retenção na fonte Amazon.com
     fxByMonth: {},             // fechamento do dólar no último dia útil de cada mês
     manualUsdByMonth: {},      // overrides manuais opcionais por mês
+    kenpMode: 'latest',        // calibração do KENP: latest | avg3 | avg
+    manualKenpRates: {},       // taxa KENP manual por loja (moeda local)
     kdpDashboardOverrides: {}, // { '2026-12': 3520.32 }
     isFetchingFx: false,
     user: null,
@@ -37,6 +39,8 @@
     state.usTaxRate = Number.isFinite(prefs.usTaxRate) ? prefs.usTaxRate : 0.30;
     state.manualUsdByMonth = Object.assign({}, prefs.manualUsdByMonth || {});
     state.kdpDashboardOverrides = Object.assign({}, prefs.kdpDashboardOverrides || {});
+    state.kenpMode = ['latest', 'avg3', 'avg'].includes(prefs.kenpMode) ? prefs.kenpMode : 'latest';
+    state.manualKenpRates = Object.assign({}, prefs.manualKenpRates || {});
     if (state.store.meta.fx) {
       KDP.seedFxCache(state.store.meta.fx);
       state.fxByMonth = Object.assign({}, state.store.meta.fx, state.fxByMonth);
@@ -67,6 +71,8 @@
       usTaxRate: state.usTaxRate,
       manualUsdByMonth: state.manualUsdByMonth,
       kdpDashboardOverrides: state.kdpDashboardOverrides,
+      kenpMode: state.kenpMode,
+      manualKenpRates: state.manualKenpRates,
     };
     persistMetaSoon();
   }
@@ -108,6 +114,8 @@
       usTaxRate: state.usTaxRate,
       lastDayFraction: state.lastDayFraction,
       kdpDashboardTotalBrl: override,
+      kenpMode: state.kenpMode,
+      manualKenpRates: state.manualKenpRates,
     });
     renderDashboard();
   }
@@ -245,7 +253,7 @@
       ? `<span class="pill pill-kenp">✓ Reconciliado c/ Painel KDP</span>`
       : a.reconciliationMode === 'closed_summary'
         ? `<span class="pill pill-kenp">✓ Mês fechado (Resumo KDP)</span>`
-        : `<span class="pill pill-primary">KENP auto-calibrado (${a.autoCalibration.referenceMonth ? KDP.formatMonthLabel(a.autoCalibration.referenceMonth) : 'padrão'})</span>`;
+        : `<span class="pill pill-primary">KENP ${(() => { const ac = a.autoCalibration; const n = (ac.usedMonths || []).length; return n > 1 ? `calibrado pela média de ${n} meses` : ac.referenceMonth ? `auto-calibrado (${KDP.formatMonthLabel(ac.referenceMonth)})` : 'com taxas padrão'; })()}${Object.keys(state.manualKenpRates || {}).length ? ' + manual' : ''}</span>`;
 
     const usdDateStr = a.fxInfo.closingDate ? ` (${KDP.formatDateBR(a.fxInfo.closingDate)})` : '';
     const fxBadge = `<span class="pill pill-ebook tabular">USD: R$ ${KDP.fmtDec(a.fxInfo.usdBrl, 4)}${usdDateStr} · ${escapeHtml(a.fxInfo.source)}</span>`;
@@ -404,23 +412,27 @@
         if (!canSave()) showToast('Modo local: as despesas não ficam salvas.', true);
       },
     });
-    if (KDP.renderFiscalPanel) {
-      const exp = KDP.normalizeExpenses(state.store.meta.expenses);
-      KDP.renderFiscalPanel({
-        root: document.getElementById('fiscalRoot'),
-        analysis: state.analysis,
-        selectedMonth: state.selectedMonth,
-        fiscal: exp.fiscal,
-        onChange(nextFiscal) {
-          const cur = KDP.normalizeExpenses(state.store.meta.expenses);
-          cur.fiscal = nextFiscal;
-          state.store.meta.expenses = cur;
-          persistMetaSoon();
-          renderExpensesTab();
-          if (!canSave()) showToast('Modo local: os ajustes não ficam salvos.', true);
-        },
-      });
-    }
+    const exp = KDP.normalizeExpenses(state.store.meta.expenses);
+    const onFiscal = (nextFiscal) => {
+      const cur = KDP.normalizeExpenses(state.store.meta.expenses);
+      cur.fiscal = nextFiscal;
+      state.store.meta.expenses = cur;
+      persistMetaSoon();
+      renderExpensesTab();
+      if (!canSave()) showToast('Modo local: os ajustes não ficam salvos.', true);
+    };
+    const fiscalCtx = (rootId) => ({
+      root: document.getElementById(rootId),
+      analysis: state.analysis,
+      selectedMonth: state.selectedMonth,
+      fiscal: exp.fiscal,
+      expenses: exp,
+      toast: showToast,
+      onChange: onFiscal,
+    });
+    if (KDP.renderCompanyPanel) KDP.renderCompanyPanel(fiscalCtx('companyRoot'));
+    if (KDP.renderFiscalPanel) KDP.renderFiscalPanel(fiscalCtx('fiscalRoot'));
+    if (KDP.renderReservePanel) KDP.renderReservePanel(fiscalCtx('reserveRoot'));
     if (KDP.renderInvoicePanel) {
       KDP.renderInvoicePanel({
         root: document.getElementById('invoiceRoot'),
@@ -755,21 +767,72 @@
       const online = state.fxByMonth[m];
       const manual = state.manualUsdByMonth[m];
       const val = manual || (online ? online.usdBrl : KDP.DEFAULT_FX_TO_BRL.USD);
-      const hint = manual ? 'manual' : (online ? `${KDP.formatDateBR(online.closingDate)}` : 'padrão');
+      const hint = manual
+        ? `manual · automático ${online ? KDP.fmtDec(online.usdBrl, 4) : '—'}`
+        : (online ? `${KDP.formatDateBR(online.closingDate)} · ${escapeHtml(online.source || '')}` : 'padrão offline');
       return `
         <div class="field">
-          <label>${escapeHtml(KDP.formatMonthLabel(m))} <span class="curr-tags">(${hint})</span></label>
+          <label class="usd-hint-row">${escapeHtml(KDP.formatMonthLabel(m))} <span class="curr-tags">(${hint})</span>
+            ${manual ? `<button type="button" class="btn btn-sm btn-ghost" data-usd-auto="${m}" title="Voltar ao dólar automático">auto</button>` : ''}</label>
           <input class="input tabular" type="text" inputmode="decimal" data-month-usd="${m}" value="${KDP.fmtDec(val, 4)}" />
         </div>
       `;
     }).join('');
+    document.querySelectorAll('[data-usd-auto]').forEach((b) => b.addEventListener('click', () => {
+      const m = b.dataset.usdAuto;
+      const inp = document.querySelector(`[data-month-usd="${m}"]`);
+      const online = state.fxByMonth[m];
+      inp.value = KDP.fmtDec(online ? online.usdBrl : KDP.DEFAULT_FX_TO_BRL.USD, 4);
+      b.remove();
+    }));
 
-    document.getElementById('kenpRatesList').innerHTML = a.marketplacesMonth.map((s) => `
-      <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border);font-size:12.5px">
-        <span><strong>${escapeHtml(s.meta.label)}</strong> <span class="curr-tags">(${escapeHtml(s.marketplace)})</span></span>
-        <span class="tabular"><strong>${KDP.fmtBRL(s.effectiveKenpRate, 4)}</strong>/pág. <span class="curr-tags">(${escapeHtml(a.kenpRateMeta[s.marketplace] || 'auto')})</span></span>
-      </div>
-    `).join('');
+    document.getElementById('selKenpMode').value = state.kenpMode || 'latest';
+    const shops = a.marketplacesMonth.length ? a.marketplacesMonth : [];
+    document.getElementById('kenpRatesList').innerHTML = `
+      <div class="kenp-rate-row curr-tags"><span>Loja · origem</span><span class="num">R$ / página</span><span class="num">Manual (moeda local)</span></div>
+      ${shops.map((s) => {
+        const info = a.autoCalibration.localRates[s.marketplace] || { currency: s.meta.currency, rate: 0 };
+        const manual = state.manualKenpRates[s.marketplace];
+        return `
+        <div class="kenp-rate-row">
+          <span><strong>${escapeHtml(s.meta.label)}</strong> <span class="curr-tags">${escapeHtml(info.currency)} ${KDP.fmtDec(info.rate, 6)} · ${escapeHtml(a.kenpRateMeta[s.marketplace] || 'auto')}</span></span>
+          <span class="tabular num"><strong>${KDP.fmtBRL(s.effectiveKenpRate, 4)}</strong></span>
+          <input class="input tabular" type="text" inputmode="decimal" data-kenp-manual="${escapeHtml(s.marketplace)}" value="${manual ? KDP.fmtDec(manual, 6) : ''}" placeholder="${KDP.fmtDec(info.rate, 6)}" aria-label="Taxa manual ${escapeHtml(s.meta.label)}" />
+        </div>`;
+      }).join('') || '<p class="curr-tags">Sem páginas KENP no mês.</p>'}`;
+
+    // Prévia da reconciliação
+    const preview = document.getElementById('calPreview');
+    const totalInput = document.getElementById('inputKdpTotal');
+    const renderPreview = () => {
+      const v = KDP.parseLocaleNumber(totalInput.value.trim());
+      const cur = a.totals.grossBrl;
+      if (!totalInput.value.trim() || !Number.isFinite(v) || v <= 0) {
+        preview.innerHTML = `Bruto calculado hoje: <strong>${KDP.fmtBRL(cur)}</strong> (livros ${KDP.fmtBRL(a.paidGrossBrl)} + KENP ${KDP.fmtBRL(cur - a.paidGrossBrl)}) · modo ${escapeHtml({ auto: 'automático', dashboard: 'reconciliado com o painel', closed_summary: 'mês fechado (Resumo)' }[a.reconciliationMode] || a.reconciliationMode)}`;
+        return;
+      }
+      const kenpTarget = v - a.paidGrossBrl;
+      const scale = a.rawKenpGrossBrl > 0 ? kenpTarget / a.rawKenpGrossBrl : null;
+      const warn = kenpTarget < 0 ? ' <span class="pill pill-danger">menor que só os livros: confira o valor</span>'
+        : (scale != null && (scale < 0.7 || scale > 1.3) ? ' <span class="pill pill-danger">ajuste grande: confira se é o bruto do mesmo período</span>' : '');
+      preview.innerHTML = `Diferença para o calculado: <strong>${KDP.fmtBRL(v - cur)}</strong> (${KDP.fmtPct(cur > 0 ? (v - cur) / cur : 0)}). O KENP do mês passa a valer <strong>${KDP.fmtBRL(Math.max(0, kenpTarget))}</strong>${scale != null ? ` (fator ${KDP.fmtDec(scale, 3)})` : ''}.${warn}`;
+    };
+    totalInput.oninput = renderPreview;
+    renderPreview();
+
+    // Precisão (teste com os outros meses fechados)
+    const acc = a.calibrationCheck ? a.calibrationCheck() : [];
+    document.getElementById('calAccuracy').innerHTML = acc.length ? `
+      <table class="cal-acc">
+        <thead><tr><th>Mês fechado</th><th class="num">Oficial</th><th class="num">Estimado</th><th class="num">Erro</th></tr></thead>
+        <tbody>${acc.map((r) => `
+          <tr><td>${escapeHtml(KDP.formatMonthLabel(r.month))} <span class="curr-tags">${escapeHtml(r.basis)}</span></td>
+          <td class="num tabular">${KDP.fmtBRL(r.officialBrl)}</td><td class="num tabular">${KDP.fmtBRL(r.estimatedBrl)}</td>
+          <td class="num tabular ${r.errorPct != null && Math.abs(r.errorPct) > 0.05 ? 'neg' : ''}">${r.errorPct == null ? '—' : (r.errorPct > 0 ? '+' : '') + KDP.fmtDec(r.errorPct * 100, 1) + '%'}</td></tr>`).join('')}
+        </tbody>
+      </table>
+      <p class="curr-tags" style="margin-top:6px">Erro médio: ${KDP.fmtDec(acc.filter((r) => r.errorPct != null).reduce((s, r) => s + Math.abs(r.errorPct), 0) / Math.max(1, acc.filter((r) => r.errorPct != null).length) * 100, 1)}%. Acima de 5%, prefira a média dos meses fechados ou reconcilie com o painel do KDP.</p>`
+      : '<p class="curr-tags">Ainda não há mês fechado (aba Resumo com KENP) nos relatórios enviados. Envie o relatório de um mês já pago para calibrar.</p>';
 
     openDrawer('calibrationDrawer');
   }
@@ -782,6 +845,15 @@
     } else {
       delete state.kdpDashboardOverrides[state.selectedMonth];
     }
+
+    state.kenpMode = document.getElementById('selKenpMode').value;
+    document.querySelectorAll('[data-kenp-manual]').forEach((inp) => {
+      const shop = inp.getAttribute('data-kenp-manual');
+      const raw = inp.value.trim();
+      const v = KDP.parseLocaleNumber(raw);
+      if (raw && Number.isFinite(v) && v > 0) state.manualKenpRates[shop] = v;
+      else delete state.manualKenpRates[shop];
+    });
 
     state.applyUsTax = document.getElementById('chkUsTax').checked;
     const taxPct = KDP.parseLocaleNumber(document.getElementById('inputUsTaxPct').value);
@@ -809,6 +881,8 @@
     state.applyUsTax = true;
     state.usTaxRate = 0.30;
     state.manualUsdByMonth = {};
+    state.kenpMode = 'latest';
+    state.manualKenpRates = {};
     delete state.kdpDashboardOverrides[state.selectedMonth];
     savePrefs();
     closeDrawer('calibrationDrawer');
