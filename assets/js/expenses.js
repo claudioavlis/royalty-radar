@@ -10,9 +10,13 @@
   //   once     → valor único no mês de início
   //   monthly  → valor todo mês a partir do início (count = nº de parcelas; vazio = sem fim)
   //   annual   → valor no mês de início e a cada 12 meses
+  //   percent  → percentual do faturamento bruto do mês (ex.: anúncios, comissão)
+  // Categoria: 'fixa' (entra na reserva mínima) ou 'variavel' (acompanha o faturamento).
   // ═══════════════════════════════════════════════════
 
-  const KIND_LABEL = { once: 'Única', monthly: 'Mensal / parcela', annual: 'Anual' };
+  const KIND_LABEL = { once: 'Única', monthly: 'Mensal / parcela', annual: 'Anual', percent: '% do faturamento' };
+  const CAT_LABEL = { fixa: 'Fixa', variavel: 'Variável' };
+  KDP.EXPENSE_KIND_LABEL = KIND_LABEL;
 
   KDP.defaultExpenses = function () {
     return {
@@ -54,7 +58,10 @@
       // 'simples': DAS estimado pelo painel Fator R; 'flat': percentual fixo
       taxMode: base.taxMode === 'flat' ? 'flat' : 'simples',
       fiscal: KDP.normalizeFiscal ? KDP.normalizeFiscal(base.fiscal) : (base.fiscal || null),
-      items: Array.isArray(base.items) ? base.items.filter((i) => i && i.id) : [],
+      items: Array.isArray(base.items) ? base.items.filter((i) => i && i.id).map((i) => Object.assign({}, i, {
+        kind: ['once', 'monthly', 'annual', 'percent'].includes(i.kind) ? i.kind : 'monthly',
+        category: i.category === 'variavel' || i.category === 'fixa' ? i.category : (i.kind === 'percent' ? 'variavel' : 'fixa'),
+      })) : [],
     };
   };
 
@@ -68,11 +75,15 @@
     return `${y}-${String(m).padStart(2, '0')}`;
   }
 
-  /** Valor de um item em determinado mês (YYYY-MM). */
-  KDP.expenseAmountInMonth = function (item, month) {
+  /** Valor de um item em determinado mês (YYYY-MM). gross = faturamento bruto do mês (para % do faturamento). */
+  KDP.expenseAmountInMonth = function (item, month, gross) {
     if (!item || item.active === false || !item.start || !(item.amount > 0)) return 0;
     const diff = monthIndex(month) - monthIndex(item.start);
     if (diff < 0) return 0;
+    if (item.kind === 'percent') {
+      const count = Number(item.count) > 0 ? Number(item.count) : Infinity;
+      return diff < count ? Math.max(0, gross || 0) * (item.amount / 100) : 0;
+    }
     if (item.kind === 'once') return diff === 0 ? item.amount : 0;
     if (item.kind === 'annual') return diff % 12 === 0 ? item.amount : 0;
     // monthly
@@ -83,9 +94,27 @@
   /** Total contratado de um item (null quando não tem fim). */
   KDP.expenseContractTotal = function (item) {
     if (!item || !(item.amount > 0)) return 0;
+    if (item.kind === 'percent') return null;
     if (item.kind === 'once') return item.amount;
     if (item.kind === 'monthly') return Number(item.count) > 0 ? item.amount * Number(item.count) : null;
     return null;
+  };
+
+  /**
+   * Custo fixo mensal médio a partir de um mês: mensais ativos + anuais ÷ 12.
+   * Despesas "Única" não entram (não se repetem).
+   */
+  KDP.fixedMonthlyCost = function (expenses, month) {
+    const exp = KDP.normalizeExpenses(expenses);
+    let total = 0; const items = [];
+    for (const it of exp.items) {
+      if (it.active === false || it.category !== 'fixa' || it.kind === 'percent' || it.kind === 'once') continue;
+      let v = 0;
+      if (it.kind === 'monthly') v = KDP.expenseAmountInMonth(it, month);
+      else if (it.kind === 'annual' && monthIndex(month) >= monthIndex(it.start)) v = it.amount / 12;
+      if (v > 0) { total += v; items.push({ item: it, value: v }); }
+    }
+    return { total, items };
   };
 
   /**
@@ -113,23 +142,37 @@
       }
     }
 
-    const rows = [...monthSet].sort().map((month) => {
-      const h = revenueByMonth[month];
+    // Com o Simples, a DRE começa no mês em que os royalties passam a ser da empresa
+    const fromIdx = useSimples && exp.fiscal && exp.fiscal.startMonth ? monthIndex(exp.fiscal.startMonth) : -Infinity;
+    const rows = [...monthSet].filter((m) => monthIndex(m) >= fromIdx).sort().map((month) => {
+      const f = fiscalByMonth[month];
+      // Regime de caixa: a receita do mês é o pagamento da Amazon que caiu na conta (royalties de 2 meses antes).
+      const cash = useSimples && exp.fiscal && exp.fiscal.regime === 'caixa';
+      const h = cash ? (f && !f.missing ? { totalBrl: f.netRev, grossBrl: f.grossRev, usTaxBrl: Math.max(0, f.grossRev - f.netRev) } : null) : revenueByMonth[month];
       const revenue = h ? h.totalBrl : 0;
       const gross = h ? h.grossBrl : 0;
       const usTax = h ? h.usTaxBrl : 0;
       const taxBaseValue = exp.taxBase === 'gross' ? gross : revenue;
-      const f = fiscalByMonth[month];
-      // Mês em aberto: o painel Fator R usa a projeção do mês inteiro; aqui a receita
+      // Competência com mês em aberto: o painel do Simples usa a projeção do mês inteiro; aqui a receita
       // é só a já realizada, então o DAS acompanha a mesma proporção.
-      const dasScale = f && f.projected && f.revenue > 0 && h ? Math.min(1, gross / f.revenue) : 1;
+      const dasScale = !cash && f && f.projected && f.revenue > 0 && h ? Math.min(1, (exp.fiscal.revenueBase === 'received' ? revenue : gross) / f.revenue) : 1;
       const tax = useSimples ? (f ? f.das * dasScale : 0) : taxBaseValue * exp.taxRate;
-      const payroll = useSimples && f ? f.inss + f.irrf : 0;
+      // Pró-labore bruto é despesa da empresa (INSS e IRRF saem dele, retidos de você).
+      // CPP de 20% só existe com receita no Anexo IV.
+      const prolabore = useSimples && f ? f.prolabore : 0;
+      const cpp = useSimples && f ? f.cpp : 0;
+      const payroll = prolabore + cpp;
       const items = exp.items
-        .map((it) => ({ item: it, value: KDP.expenseAmountInMonth(it, month) }))
+        .map((it) => ({ item: it, value: KDP.expenseAmountInMonth(it, month, gross) }))
         .filter((x) => x.value > 0);
       const costs = items.reduce((s, x) => s + x.value, 0);
-      return { month, hasData: !!h, gross, usTax, revenue, tax, payroll, prolabore: f ? f.prolabore : 0, costs, items, profit: revenue - tax - payroll - costs };
+      const fixedCosts = items.filter((x) => x.item.category === 'fixa').reduce((s, x) => s + x.value, 0);
+      return {
+        month, hasData: !!h, future: !!(f && f.future), srcMonth: f ? f.srcMonth : null, received: !!(f && f.receivedSet), gross, usTax, revenue, tax, payroll, prolabore, cpp,
+        prolaboreWithheld: useSimples && f ? f.inss + f.irrf : 0, prolaboreNet: useSimples && f ? f.prolaboreNet : 0,
+        irpjInDas: useSimples && f ? f.irpjInDas * dasScale : 0,
+        costs, fixedCosts, variableCosts: costs - fixedCosts, items, profit: revenue - tax - payroll - costs,
+      };
     });
 
     const totals = rows.reduce((acc, r) => {
@@ -152,6 +195,7 @@
     const start = it.start ? KDP.formatMonthLabel(it.start) : '—';
     if (it.kind === 'once') return `Em ${start}`;
     if (it.kind === 'annual') return `Todo ano desde ${start}`;
+    if (it.kind === 'percent') return Number(it.count) > 0 ? `${it.count} mês(es) desde ${start}` : `Todo mês desde ${start}`;
     return Number(it.count) > 0 ? `${it.count}× desde ${start}` : `Todo mês desde ${start}`;
   }
 
@@ -182,16 +226,17 @@
           <div>
             <h3 class="panel-title">Resultado da empresa — ${esc(KDP.formatMonthLabel(sel.month))}</h3>
             <p class="panel-subtitle">${simples
-              ? 'Royalties líquidos do mês − DAS estimado sobre a receita bruta − INSS/IRRF do pró-labore − despesas. O pró-labore em si é seu: não entra como custo aqui.'
+              ? `${exp.fiscal && exp.fiscal.regime === 'caixa' ? 'Pagamento da Amazon que caiu na conta no mês (royalties de 2 meses antes)' : 'Royalties líquidos do mês (após a retenção dos EUA)'} − DAS − pró-labore bruto − despesas = lucro que pode virar distribuição.`
               : `Royalties do mês − imposto (${taxPct}% sobre a ${baseLabel}) − despesas da empresa`}</p>
           </div>
         </div>
-        <div class="mini-stats">
-          <div class="mini-stat"><small>Receita líquida KDP</small><strong class="tabular">${money(sel.revenue)}</strong></div>
-          <div class="mini-stat"><small>${taxLabel}</small><strong class="tabular" style="color:var(--danger)">-${money(sel.tax)}</strong>
-            ${simples ? `<div class="curr-tags">INSS/IRRF do pró-labore: -${money(sel.payroll)}</div>` : ''}</div>
+        <div class="mini-stats ${simples ? 'fiscal-stats' : ''}">
+          <div class="mini-stat"><small>${exp.fiscal && exp.fiscal.regime === 'caixa' ? 'Recebido da Amazon' + (sel.srcMonth ? ' (royalties de ' + esc(KDP.formatMonthLabel(sel.srcMonth)) + ')' : '') : 'Receita líquida KDP'}</small><strong class="tabular">${money(sel.revenue)}</strong></div>
+          <div class="mini-stat"><small>${taxLabel}</small><strong class="tabular" style="color:var(--danger)">-${money(sel.tax)}</strong></div>
+          ${simples ? `<div class="mini-stat"><small>Pró-labore bruto${sel.cpp ? ' + CPP' : ''}</small><strong class="tabular" style="color:var(--danger)">-${money(sel.payroll)}</strong>
+            <div class="curr-tags">você recebe ${money(sel.prolaboreNet || 0)} · INSS/IRRF retidos ${money(sel.prolaboreWithheld || 0)}</div></div>` : ''}
           <div class="mini-stat"><small>Despesas do mês</small><strong class="tabular" style="color:var(--danger)">-${money(sel.costs)}</strong>
-            <div class="curr-tags">${sel.items.length ? sel.items.map((x) => esc(x.item.name)).join(' · ') : 'nenhuma'}</div></div>
+            <div class="curr-tags">fixas ${money(sel.fixedCosts || 0)} · variáveis ${money(sel.variableCosts || 0)}</div></div>
           <div class="mini-stat"><small>Lucro do mês</small><strong class="tabular">${signed(sel.profit)}</strong></div>
         </div>
 
@@ -203,7 +248,7 @@
               <option value="flat" ${simples ? '' : 'selected'}>Percentual fixo</option>
             </select>
           </label>
-          ${simples ? '<p class="exp-hint">O DAS vem do painel “Fator R e pró-labore” abaixo, calculado sobre a receita bruta com a alíquota efetiva do anexo de cada mês.</p>' : `
+          ${simples ? '<p class="exp-hint">O DAS e o pró-labore vêm do painel “Simples Nacional e pró-labore”, calculados sobre a receita bruta com a alíquota de cada CNAE. Só entram os meses desde o início da empresa.</p>' : `
           <label class="exp-field">
             <span>Imposto sobre a receita (%)</span>
             <input type="text" inputmode="decimal" id="expTaxRate" class="input tabular" value="${taxPct}" placeholder="6" />
@@ -231,14 +276,20 @@
         <form id="expForm" class="exp-form hidden" autocomplete="off">
           <input type="hidden" name="id" />
           <label class="exp-field exp-grow"><span>Descrição</span><input class="input" name="name" required maxlength="80" placeholder="Ex.: Mensalidade contabilidade" /></label>
-          <label class="exp-field"><span>Valor (R$)</span><input class="input tabular" name="amount" required inputmode="decimal" placeholder="0,00" /></label>
           <label class="exp-field"><span>Tipo</span>
             <select class="select" name="kind">
               <option value="monthly">Mensal / parcela</option>
               <option value="once">Única</option>
               <option value="annual">Anual</option>
+              <option value="percent">% do faturamento</option>
             </select></label>
-          <label class="exp-field exp-count"><span>Nº de parcelas</span><input class="input tabular" name="count" type="number" min="1" step="1" placeholder="sem fim" /></label>
+          <label class="exp-field"><span class="exp-amount-label">Valor (R$)</span><input class="input tabular" name="amount" required inputmode="decimal" placeholder="0,00" /></label>
+          <label class="exp-field"><span>Categoria</span>
+            <select class="select" name="category">
+              <option value="fixa">Fixa (entra na reserva)</option>
+              <option value="variavel">Variável</option>
+            </select></label>
+          <label class="exp-field exp-count"><span>Nº de meses</span><input class="input tabular" name="count" type="number" min="1" step="1" placeholder="sem fim" /></label>
           <label class="exp-field"><span>Início</span><input class="input" name="start" type="month" required /></label>
           <label class="exp-field exp-grow"><span>Observação</span><input class="input" name="note" maxlength="240" placeholder="opcional" /></label>
           <div class="exp-form-actions">
@@ -250,8 +301,8 @@
         <div class="table-wrap">
           <table class="exp-table">
             <thead><tr>
-              <th>Ativa</th><th>Despesa</th><th>Tipo</th><th>Quando</th>
-              <th class="num">Valor</th><th class="num">Total</th><th></th>
+              <th>Ativa</th><th>Despesa</th><th>Tipo</th><th>Categoria</th><th>Quando</th>
+              <th class="num">Valor</th><th class="num">Neste mês</th><th class="num">Total</th><th></th>
             </tr></thead>
             <tbody>
               ${exp.items.length ? exp.items.map((it) => {
@@ -261,15 +312,17 @@
                   <td><input type="checkbox" data-exp-toggle="${esc(it.id)}" ${it.active === false ? '' : 'checked'} aria-label="Ativa" /></td>
                   <td><strong>${esc(it.name)}</strong>${it.note ? `<div class="curr-tags exp-note">${esc(it.note)}</div>` : ''}</td>
                   <td>${KIND_LABEL[it.kind] || it.kind}</td>
+                  <td><span class="pill ${it.category === 'fixa' ? 'pill-primary' : 'pill-ebook'}">${CAT_LABEL[it.category] || it.category}</span></td>
                   <td>${esc(itemSchedule(it))}</td>
-                  <td class="num tabular">${money(it.amount)}</td>
+                  <td class="num tabular">${it.kind === 'percent' ? KDP.fmtDec(it.amount, 2) + '%' : money(it.amount)}</td>
+                  <td class="num tabular">${(() => { const v = KDP.expenseAmountInMonth(it, sel.month, sel.gross || 0); return v > 0 ? money(v) : '—'; })()}</td>
                   <td class="num tabular">${total == null ? '—' : money(total)}</td>
                   <td class="num" style="white-space:nowrap">
                     <button class="btn btn-sm" data-exp-edit="${esc(it.id)}">Editar</button>
                     <button class="btn btn-sm btn-danger-ghost" data-exp-del="${esc(it.id)}">Excluir</button>
                   </td>
                 </tr>`;
-              }).join('') : '<tr><td colspan="7" style="text-align:center;color:var(--text-muted)">Nenhuma despesa cadastrada.</td></tr>'}
+              }).join('') : '<tr><td colspan="9" style="text-align:center;color:var(--text-muted)">Nenhuma despesa cadastrada.</td></tr>'}
             </tbody>
           </table>
         </div>
@@ -286,12 +339,12 @@
           <table>
             <thead><tr>
               <th>Mês</th><th class="num">Receita líquida</th><th class="num">${taxLabel}</th>
-              ${simples ? '<th class="num">INSS/IRRF pró-labore</th>' : ''}<th class="num">Despesas</th><th class="num">Lucro</th>
+              ${simples ? '<th class="num">Pró-labore bruto</th>' : ''}<th class="num">Despesas</th><th class="num">Lucro</th>
             </tr></thead>
             <tbody>
               ${pnl.rows.slice().reverse().map((r) => `
                 <tr${r.month === sel.month ? ' class="row-current"' : ''}>
-                  <td><strong>${esc(KDP.formatMonthLabel(r.month))}</strong>${r.hasData ? '' : ' <span class="curr-tags">sem royalties guardados</span>'}</td>
+                  <td><strong>${esc(KDP.formatMonthLabel(r.month))}</strong>${r.future ? ' <span class="curr-tags">a receber</span>' : ''}${r.hasData ? '' : ' <span class="curr-tags">sem royalties guardados</span>'}${r.srcMonth && exp.fiscal && exp.fiscal.regime === 'caixa' ? `<div class="curr-tags">pagamento dos royalties de ${esc(KDP.formatMonthLabel(r.srcMonth))}${r.received ? ' (valor real)' : ''}</div>` : ''}</td>
                   <td class="num tabular">${money(r.revenue)}</td>
                   <td class="num tabular" style="color:var(--danger)">${r.tax > 0 ? '-' + money(r.tax) : '—'}</td>
                   ${simples ? `<td class="num tabular" style="color:var(--danger)">${r.payroll > 0 ? '-' + money(r.payroll) : '—'}</td>` : ''}
@@ -334,7 +387,14 @@
 
     const form = root.querySelector('#expForm');
     const countField = form.querySelector('.exp-count');
-    const syncKind = () => { countField.classList.toggle('hidden', form.kind.value !== 'monthly'); };
+    const amountLabel = form.querySelector('.exp-amount-label');
+    const syncKind = () => {
+      const k = form.kind.value;
+      countField.classList.toggle('hidden', k !== 'monthly' && k !== 'percent');
+      amountLabel.textContent = k === 'percent' ? 'Percentual (%)' : 'Valor (R$)';
+      form.amount.placeholder = k === 'percent' ? '10' : '0,00';
+    };
+    form.kind.addEventListener('change', () => { if (form.kind.value === 'percent') form.category.value = 'variavel'; });
     form.kind.addEventListener('change', syncKind);
 
     const openForm = (it) => {
@@ -343,6 +403,7 @@
       form.name.value = it ? it.name : '';
       form.amount.value = it ? KDP.fmtDec(it.amount, 2) : '';
       form.kind.value = it ? it.kind : 'monthly';
+      form.category.value = it ? (it.category || 'fixa') : 'fixa';
       form.count.value = it && it.count ? it.count : '';
       form.start.value = it ? it.start : (ctx.selectedMonth || '');
       form.note.value = it && it.note ? it.note : '';
@@ -356,7 +417,7 @@
     form.addEventListener('submit', (e) => {
       e.preventDefault();
       const amount = KDP.parseLocaleNumber(form.amount.value);
-      if (!Number.isFinite(amount) || amount <= 0) { form.amount.focus(); return; }
+      if (!Number.isFinite(amount) || amount <= 0 || (form.kind.value === 'percent' && amount > 100)) { form.amount.focus(); return; }
       if (!/^\d{4}-\d{2}$/.test(form.start.value)) { form.start.focus(); return; }
       const next = clone();
       const id = form.id.value || `exp_${Date.now().toString(36)}`;
@@ -366,7 +427,8 @@
         name: form.name.value.trim(),
         amount: Math.round(amount * 100) / 100,
         kind: form.kind.value,
-        count: form.kind.value === 'monthly' && Number(form.count.value) > 0 ? Math.floor(Number(form.count.value)) : null,
+        count: (form.kind.value === 'monthly' || form.kind.value === 'percent') && Number(form.count.value) > 0 ? Math.floor(Number(form.count.value)) : null,
+        category: form.category.value === 'variavel' ? 'variavel' : 'fixa',
         start: form.start.value,
         active: prev ? prev.active !== false : true,
         note: form.note.value.trim(),

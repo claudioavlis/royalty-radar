@@ -55,6 +55,9 @@ assets/
     ├── kdpParser.js         # leitura do .xlsx do KDP (PT/EN)
     ├── store.js             # formato salvo e junção de envios
     ├── analyticsEngine.js   # retenção EUA, calibração KENP, projeções
+    ├── fiscal.js            # Simples Nacional: CNAEs, anexos, Fator R (regras 2026/2027), DAS e pró-labore
+    ├── company.js           # empresa e CNAEs, reserva mínima no caixa e lucro distribuível
+    ├── expenses.js          # despesas e DRE da empresa
     ├── charts.js, exporter.js
     ├── cloud.js             # login + Firestore
     └── app.js               # tela e eventos
@@ -77,7 +80,10 @@ Cada envio também guarda **todas as abas** do Excel do KDP:
 - `users/{uid}/kdp/r_AAAA-MM` → `{ "<nome da aba>": { h: [cabeçalhos], d: índice da coluna de data, r: [linhas] } }`
 - `users/{uid}/kdp/r_misc` → abas sem coluna de data (última versão enviada)
 - `users/{uid}/kdp/covers` → capas enviadas no Catálogo: imagens soltas ou o .zip da pasta do Google Drive; casadas pelo ASIN no nome, por "Capa XX - Título" (título no idioma ou o original + idioma) ou pelo título. O app não busca nada no site da Amazon.
-- `meta.catalog` → correções de série, volume, idioma e ASIN; `meta.expenses` → despesas, imposto (Simples com Fator R ou % fixo) e `meta.expenses.fiscal` (início da empresa, anexo, regime, meta da folha, exportação, salário mínimo, teto do INSS e pró-labore pago por mês)
+- `meta.catalog` → correções de série, volume, idioma e ASIN; `meta.expenses` → despesas (fixas, variáveis e % do faturamento), imposto (Simples ou % fixo) e `meta.expenses.fiscal`:
+  dados da empresa (`company`), CNAEs com a regra no Simples e o % da receita de cada um (`cnaes`), modo do pró-labore, regime, exportação,
+  salário mínimo, teto do INSS, janelas de 2027, pró-labore pago por mês (`paid`), lucro distribuído por mês (`distributed`) e a reserva mínima (`reserve`)
+- `meta.prefs` → retenção EUA, dólar manual por mês, reconciliação com o painel KDP, modo de calibração do KENP (`kenpMode`) e taxas KENP manuais (`manualKenpRates`)
 - `meta.seriesMap` → planilha de séries importada no Catálogo (`byAsin`/`byTitle` → série, nº, idioma). Ordem de prioridade: correção manual > planilha (ASIN, depois título) > título do KDP. Colunas aceitas: Livro/Nome do livro, ASIN ou ASIN/ISBN, Nome da Série ou Série (vazio, "-", "Não" ou "standalone" = livro único), Série (Sim/Não), Nº na Série, Idioma.
 
 Veja e exporte as tabelas na aba **Planilhas KDP**.

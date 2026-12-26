@@ -427,8 +427,13 @@
 
       <!-- TAB: Contabilidade (despesas, imposto e royalties por moeda) -->
       <div id="tab-expenses" class="tab-pane hidden">
-        <div id="expensesRoot"></div>
+        <nav class="acc-subnav" aria-label="Seções da contabilidade">
+          <a href="#companyRoot">Empresa e CNAEs</a><a href="#fiscalRoot">Simples e pró-labore</a><a href="#expensesRoot">Resultado e despesas</a><a href="#reserveRoot">Reserva e distribuição</a><a href="#invoiceRoot">Royalties por moeda</a>
+        </nav>
+        <div id="companyRoot"></div>
         <div id="fiscalRoot"></div>
+        <div id="expensesRoot"></div>
+        <div id="reserveRoot"></div>
         <div id="invoiceRoot"></div>
       </div>
 
@@ -473,18 +478,34 @@
         <div class="form-section">
           <h4>3. Reconciliar Bruto com o Painel KDP (Opcional)</h4>
           <p>
-            Informe o total <strong>bruto</strong> de <strong>"Royalties estimados (BRL)"</strong> do painel KDP (ex.: <code>3520,32</code>). A retenção de 30% da Amazon.com continuará sendo descontada sobre a parcela dos EUA.
+            Informe o total <strong>bruto</strong> de <strong>"Royalties estimados (BRL)"</strong> do painel KDP (ex.: <code>3520,32</code>). O app ajusta só o KENP do mês para bater com esse total; a retenção de 30% da Amazon.com continua sendo descontada sobre a parcela dos EUA.
           </p>
           <div class="field">
             <label for="inputKdpTotal">Royalties estimados no painel KDP — Bruto (R$)</label>
             <input id="inputKdpTotal" class="input tabular" type="text" inputmode="decimal" placeholder="Ex.: 3520,32 (opcional)" />
           </div>
+          <div id="calPreview" class="cal-preview"></div>
         </div>
 
         <div class="form-section">
-          <h4>4. Taxas KENP Efetivas por Loja</h4>
-          <p>Calculadas automaticamente via mês fechado + câmbio do último dia útil.</p>
+          <h4>4. Taxa do KENP por loja</h4>
+          <p>De onde vem o valor por página: o mês fechado mais recente da aba Resumo, a média dos últimos meses fechados (mais estável) ou um valor seu em moeda local.</p>
+          <div class="field" style="max-width:320px">
+            <label for="selKenpMode">Calibrar o KENP pelo</label>
+            <select id="selKenpMode" class="select">
+              <option value="latest">Mês fechado mais recente</option>
+              <option value="avg3">Média dos 3 últimos meses fechados</option>
+              <option value="avg">Média de todos os meses fechados</option>
+            </select>
+          </div>
           <div id="kenpRatesList"></div>
+          <p class="curr-tags" style="margin-top:8px">Deixe o campo vazio para usar a calibração automática. A taxa manual vale para todos os meses abertos.</p>
+        </div>
+
+        <div class="form-section">
+          <h4>5. Precisão da calibração</h4>
+          <p>Para cada mês fechado, o app refaz a estimativa usando só os <em>outros</em> meses e compara com o valor oficial da aba Resumo. É a margem de erro esperada no mês aberto.</p>
+          <div id="calAccuracy"></div>
         </div>
       </div>
       <div class="drawer-footer">
@@ -540,6 +561,7 @@
   <script src="assets/js/exporter.js"></script>
   <script src="assets/js/expenses.js"></script>
   <script src="assets/js/fiscal.js"></script>
+  <script src="assets/js/company.js"></script>
   <script src="assets/js/accounting.js"></script>
   <script src="assets/js/catalog.js"></script>
   <script src="assets/js/app.js"></script>

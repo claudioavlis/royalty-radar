@@ -49,28 +49,23 @@
     };
   }
 
-  /**
-   * Descobre automaticamente taxas KENP reais em moeda local a partir do mês fechado
-   * mais recente presente na aba "Resumo" (onde Resumo > Vendas combinadas).
-   */
-  KDP.autoCalibrateKenpFromClosedMonths = function (dataset) {
-    const derivedLocalRates = {};
-    for (const [shop, info] of Object.entries(KDP.DEFAULT_KENP_LOCAL_RATES)) {
-      derivedLocalRates[shop] = { currency: info.currency, rate: info.rate, source: 'padrão' };
-    }
+  const SINGLE_STORE_CURRENCIES = {
+    USD: 'Amazon.com', BRL: 'Amazon.com.br', GBP: 'Amazon.co.uk', CAD: 'Amazon.ca',
+    MXN: 'Amazon.com.mx', INR: 'Amazon.in', AUD: 'Amazon.com.au', JPY: 'Amazon.co.jp',
+  };
+  const EUR_SHOPS = ['Amazon.de', 'Amazon.es', 'Amazon.fr', 'Amazon.it', 'Amazon.nl'];
 
-    const closedMonths = [];
-
+  /** Meses fechados: aba Resumo com KENP já somado (Resumo > vendas em 2+ moedas). */
+  function findClosedMonths(dataset) {
+    const closed = [];
     for (const month of dataset.months) {
       const sum = dataset.summaryByMonth[month];
       if (!sum) continue;
-
       const salesByCur = {};
       for (const s of dataset.sales) {
         if (s.month !== month) continue;
         salesByCur[s.currency] = (salesByCur[s.currency] || 0) + s.royalty;
       }
-
       const kenpByShop = {};
       const kenpByCur = {};
       for (const k of dataset.kenp) {
@@ -79,73 +74,106 @@
         const meta = KDP.getShopMeta(k.marketplace);
         kenpByCur[meta.currency] = (kenpByCur[meta.currency] || 0) + k.pages;
       }
-
-      let totalPositiveDiffCount = 0;
+      let count = 0;
       const kenpPayoutByCur = {};
       for (const [cur, resVal] of Object.entries(sum.royaltiesByCurrency)) {
-        const sVal = salesByCur[cur] || 0;
-        const diff = resVal - sVal;
-        if (diff > 0.5 && (kenpByCur[cur] || 0) > 50) {
-          totalPositiveDiffCount++;
-          kenpPayoutByCur[cur] = diff;
-        }
+        const diff = resVal - (salesByCur[cur] || 0);
+        if (diff > 0.5 && (kenpByCur[cur] || 0) > 50) { count++; kenpPayoutByCur[cur] = diff; }
       }
+      if (count >= 2) closed.push({ month, kenpPayoutByCur, kenpByCur, kenpByShop, salesByCur, official: sum.royaltiesByCurrency });
+    }
+    return closed; // mais recente primeiro (dataset.months vem do mais novo para o mais antigo)
+  }
 
-      if (totalPositiveDiffCount >= 2) {
-        closedMonths.push({ month, kenpPayoutByCur, kenpByCur, kenpByShop });
+  /** Taxas KENP em moeda local a partir de um conjunto de meses fechados (soma ponderada pelas páginas). */
+  function deriveRates(closedSubset, label) {
+    const rates = {};
+    for (const [shop, info] of Object.entries(KDP.DEFAULT_KENP_LOCAL_RATES)) {
+      rates[shop] = { currency: info.currency, rate: info.rate, source: 'padrão' };
+    }
+    if (!closedSubset.length) return rates;
+    for (const [cur, shop] of Object.entries(SINGLE_STORE_CURRENCIES)) {
+      let pay = 0, pages = 0;
+      for (const c of closedSubset) {
+        if (c.kenpPayoutByCur[cur] && c.kenpByShop[shop] > 0) { pay += c.kenpPayoutByCur[cur]; pages += c.kenpByShop[shop]; }
+      }
+      if (pages > 0) rates[shop] = { currency: cur, rate: pay / pages, source: label };
+    }
+    let payEur = 0, expEur = 0;
+    for (const c of closedSubset) {
+      if (!c.kenpPayoutByCur.EUR || !(c.kenpByCur.EUR > 0)) continue;
+      let expected = 0;
+      for (const sh of EUR_SHOPS) expected += (c.kenpByShop[sh] || 0) * (KDP.DEFAULT_KENP_LOCAL_RATES[sh]?.rate || 0.0033);
+      if (expected > 0) { payEur += c.kenpPayoutByCur.EUR; expEur += expected; }
+    }
+    if (expEur > 0) {
+      const f = payEur / expEur;
+      for (const sh of EUR_SHOPS) {
+        const base = KDP.DEFAULT_KENP_LOCAL_RATES[sh]?.rate || 0.0033;
+        rates[sh] = { currency: 'EUR', rate: base * f, source: `${label} (EUR)` };
       }
     }
+    return rates;
+  }
 
-    const refClosed = closedMonths[0] || null;
-    if (refClosed) {
-      const { month, kenpPayoutByCur, kenpByCur, kenpByShop } = refClosed;
-
-      const singleStoreCurrencies = {
-        USD: 'Amazon.com',
-        BRL: 'Amazon.com.br',
-        GBP: 'Amazon.co.uk',
-        CAD: 'Amazon.ca',
-        MXN: 'Amazon.com.mx',
-        INR: 'Amazon.in',
-        AUD: 'Amazon.com.au',
-        JPY: 'Amazon.co.jp',
-      };
-      for (const [cur, shop] of Object.entries(singleStoreCurrencies)) {
-        if (kenpPayoutByCur[cur] && kenpByShop[shop] > 0) {
-          derivedLocalRates[shop] = {
-            currency: cur,
-            rate: kenpPayoutByCur[cur] / kenpByShop[shop],
-            source: `oficial ${KDP.formatMonthLabel(month)}`,
-          };
-        }
-      }
-
-      if (kenpPayoutByCur.EUR && kenpByCur.EUR > 0) {
-        const eurShops = ['Amazon.de', 'Amazon.es', 'Amazon.fr', 'Amazon.it', 'Amazon.nl'];
-        let expectedEur = 0;
-        for (const sh of eurShops) {
-          const pages = kenpByShop[sh] || 0;
-          expectedEur += pages * (KDP.DEFAULT_KENP_LOCAL_RATES[sh]?.rate || 0.0033);
-        }
-        if (expectedEur > 0) {
-          const eurFactor = kenpPayoutByCur.EUR / expectedEur;
-          for (const sh of eurShops) {
-            const base = KDP.DEFAULT_KENP_LOCAL_RATES[sh]?.rate || 0.0033;
-            derivedLocalRates[sh] = {
-              currency: 'EUR',
-              rate: base * eurFactor,
-              source: `calibrado EUR ${KDP.formatMonthLabel(month)}`,
-            };
-          }
-        }
-      }
+  /**
+   * Descobre as taxas KENP reais em moeda local a partir dos meses fechados.
+   * options.kenpMode: 'latest' (mês fechado mais recente) | 'avg3' (até 3 últimos) | 'avg' (todos)
+   * options.manualKenpRates: { loja: taxa por página em moeda local } — sobrepõe tudo.
+   */
+  KDP.autoCalibrateKenpFromClosedMonths = function (dataset, options) {
+    const opts = options || {};
+    const mode = ['latest', 'avg3', 'avg'].includes(opts.kenpMode) ? opts.kenpMode : 'latest';
+    const closedMonths = findClosedMonths(dataset);
+    const used = mode === 'latest' ? closedMonths.slice(0, 1) : mode === 'avg3' ? closedMonths.slice(0, 3) : closedMonths;
+    const label = !used.length ? 'padrão'
+      : used.length === 1 ? `oficial ${KDP.formatMonthLabel(used[0].month)}`
+        : `média de ${used.length} meses fechados`;
+    const localRates = deriveRates(used, label);
+    const manual = opts.manualKenpRates || {};
+    for (const [shop, rate] of Object.entries(manual)) {
+      if (!(Number.isFinite(rate) && rate > 0)) continue;
+      const cur = (localRates[shop] && localRates[shop].currency) || KDP.getShopMeta(shop).currency;
+      localRates[shop] = { currency: cur, rate, source: 'manual' };
     }
-
     return {
+      mode,
+      closedMonths,
       closedMonthKeys: new Set(closedMonths.map((c) => c.month)),
-      referenceMonth: refClosed ? refClosed.month : null,
-      localRates: derivedLocalRates,
+      usedMonths: used.map((c) => c.month),
+      referenceMonth: used[0] ? used[0].month : null,
+      localRates,
     };
+  };
+
+  /**
+   * Teste da calibração: para cada mês fechado, estima o total só com vendas + páginas ×
+   * taxas tiradas dos OUTROS meses fechados e compara com a aba Resumo (valor oficial).
+   * Mostra quanto o mês aberto pode errar com a calibração atual.
+   */
+  KDP.calibrationBacktest = function (dataset, autoCal, fxForMonth) {
+    const closed = autoCal.closedMonths || [];
+    return closed.map((c) => {
+      const others = closed.filter((o) => o.month !== c.month);
+      const rates = deriveRates(others, 'teste');
+      const fx = fxForMonth(c.month) || {};
+      let officialBrl = 0, estimatedBrl = 0;
+      const byCur = {};
+      const curs = new Set([...Object.keys(c.official), ...Object.keys(c.salesByCur)]);
+      for (const cur of curs) {
+        let kenp = 0;
+        for (const [shop, pages] of Object.entries(c.kenpByShop)) {
+          const info = rates[shop] || { currency: KDP.getShopMeta(shop).currency, rate: 0.0035 };
+          if (info.currency === cur) kenp += pages * info.rate;
+        }
+        const est = (c.salesByCur[cur] || 0) + kenp;
+        const off = c.official[cur] || 0;
+        byCur[cur] = { official: off, estimated: est };
+        officialBrl += off * (fx[cur] || 1);
+        estimatedBrl += est * (fx[cur] || 1);
+      }
+      return { month: c.month, officialBrl, estimatedBrl, diffBrl: estimatedBrl - officialBrl, errorPct: officialBrl > 0 ? estimatedBrl / officialBrl - 1 : null, byCur, basis: others.length ? `${others.length} outro(s) mês(es)` : 'taxas padrão' };
+    });
   };
 
   /**
@@ -162,7 +190,7 @@
     const isUsStore = (marketplace) => String(marketplace || '').trim().toLowerCase() === 'amazon.com';
     const taxFactor = (marketplace) => (isUsStore(marketplace) ? usTaxRate : 0);
 
-    const autoCal = KDP.autoCalibrateKenpFromClosedMonths(dataset);
+    const autoCal = KDP.autoCalibrateKenpFromClosedMonths(dataset, { kenpMode: options.kenpMode, manualKenpRates: options.manualKenpRates });
     const fxInfo = resolveMonthFx(selectedMonth, options);
     const fx = fxInfo.fx;
 
@@ -709,7 +737,16 @@
     const currIdx = monthlyHistory.findIndex((x) => x.month === selectedMonth);
     const prevMonth = currIdx > 0 ? monthlyHistory[currIdx - 1] : null;
 
+    let calibrationCheck = null;
+    const calibrationCheckFn = () => {
+      if (!calibrationCheck) calibrationCheck = KDP.calibrationBacktest(dataset, autoCal, (m) => monthVal(m).fx);
+      return calibrationCheck;
+    };
+
     return {
+      calibrationCheck: calibrationCheckFn,
+      rawKenpGrossBrl,
+      paidGrossBrl,
       selectedMonth,
       selectedMonthLabel: KDP.formatMonthLabel(selectedMonth),
       reconciliationMode,
