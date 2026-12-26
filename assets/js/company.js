@@ -245,7 +245,7 @@
       const distributed = cfg.distributed[r.month] || 0;
       accAvailable += distributable; accDistributed += distributed;
       return {
-        month: r.month, hasData: r.hasData, gross: r.gross, revenue: r.revenue, tax: r.tax, payroll: r.payroll, costs: r.costs,
+        month: r.month, hasData: r.hasData, future: r.future, gross: r.gross, revenue: r.revenue, tax: r.tax, payroll: r.payroll, costs: r.costs,
         obligations, obligationsTotal, fixedMonthly: fixed.total, fixedItems: fixed.items, fixedBurn, cushion, buffer, reserve,
         reservePct: r.revenue > 0 ? reserve / r.revenue : null,
         profit, limit, distributable, distributed,
@@ -325,7 +325,9 @@
                 </select></label>
               <label class="exp-field"><span>Saldo atual Cora + Wise (R$)</span><input class="input tabular" id="rsCash" inputmode="decimal" value="${hasCash ? dec(res.cashBalance) : ''}" placeholder="opcional" /></label>
             </div>
-            <p class="exp-hint block">Em regime de competência, o DAS de um mês vence antes de a Amazon pagar os royalties dele (cerca de 60 dias depois). Por isso a reserva guarda o DAS e o pró-labore do mês seguinte.
+            <p class="exp-hint block">${cfg.regime === 'caixa'
+              ? `O pagamento da Amazon cai no fim do mês (dia 29/30). O DAS e o INSS desse dinheiro vencem no dia 20 do mês seguinte e o pró-labore no 5º dia útil: tudo isso precisa ficar parado na conta até lá, antes de qualquer distribuição.`
+              : 'Em regime de competência, o DAS de um mês vence antes de a Amazon pagar os royalties dele (cerca de 60 dias depois). Por isso a reserva guarda o DAS e o pró-labore do mês seguinte.'}
               Distribua lucro só depois de pagar DAS, pró-labore e despesas, e registre cada distribuição na coluna “Distribuído” para o acumulado ficar certo.</p>
           </div>
         </div>
@@ -340,7 +342,7 @@
             <tbody>
               ${rows.slice().reverse().map((r) => `
                 <tr${r.month === sel.month ? ' class="row-current"' : ''}>
-                  <td><strong>${esc(KDP.formatMonthLabel(r.month))}</strong>${r.hasData ? '' : ' <span class="curr-tags">sem royalties</span>'}</td>
+                  <td><strong>${esc(KDP.formatMonthLabel(r.month))}</strong>${r.future ? ' <span class="curr-tags">a receber</span>' : ''}${r.hasData ? '' : ' <span class="curr-tags">sem royalties</span>'}</td>
                   <td class="num tabular">${money(r.gross)}</td>
                   <td class="num tabular">${money(r.revenue)}</td>
                   <td class="num tabular">${money(r.obligationsTotal)}</td>

@@ -145,15 +145,17 @@
     // Com o Simples, a DRE começa no mês em que os royalties passam a ser da empresa
     const fromIdx = useSimples && exp.fiscal && exp.fiscal.startMonth ? monthIndex(exp.fiscal.startMonth) : -Infinity;
     const rows = [...monthSet].filter((m) => monthIndex(m) >= fromIdx).sort().map((month) => {
-      const h = revenueByMonth[month];
+      const f = fiscalByMonth[month];
+      // Regime de caixa: a receita do mês é o pagamento da Amazon que caiu na conta (royalties de 2 meses antes).
+      const cash = useSimples && exp.fiscal && exp.fiscal.regime === 'caixa';
+      const h = cash ? (f && !f.missing ? { totalBrl: f.netRev, grossBrl: f.grossRev, usTaxBrl: Math.max(0, f.grossRev - f.netRev) } : null) : revenueByMonth[month];
       const revenue = h ? h.totalBrl : 0;
       const gross = h ? h.grossBrl : 0;
       const usTax = h ? h.usTaxBrl : 0;
       const taxBaseValue = exp.taxBase === 'gross' ? gross : revenue;
-      const f = fiscalByMonth[month];
-      // Mês em aberto: o painel Fator R usa a projeção do mês inteiro; aqui a receita
+      // Competência com mês em aberto: o painel do Simples usa a projeção do mês inteiro; aqui a receita
       // é só a já realizada, então o DAS acompanha a mesma proporção.
-      const dasScale = f && f.projected && f.revenue > 0 && h ? Math.min(1, gross / f.revenue) : 1;
+      const dasScale = !cash && f && f.projected && f.revenue > 0 && h ? Math.min(1, (exp.fiscal.revenueBase === 'received' ? revenue : gross) / f.revenue) : 1;
       const tax = useSimples ? (f ? f.das * dasScale : 0) : taxBaseValue * exp.taxRate;
       // Pró-labore bruto é despesa da empresa (INSS e IRRF saem dele, retidos de você).
       // CPP de 20% só existe com receita no Anexo IV.
@@ -166,7 +168,7 @@
       const costs = items.reduce((s, x) => s + x.value, 0);
       const fixedCosts = items.filter((x) => x.item.category === 'fixa').reduce((s, x) => s + x.value, 0);
       return {
-        month, hasData: !!h, gross, usTax, revenue, tax, payroll, prolabore, cpp,
+        month, hasData: !!h, future: !!(f && f.future), srcMonth: f ? f.srcMonth : null, received: !!(f && f.receivedSet), gross, usTax, revenue, tax, payroll, prolabore, cpp,
         prolaboreWithheld: useSimples && f ? f.inss + f.irrf : 0, prolaboreNet: useSimples && f ? f.prolaboreNet : 0,
         irpjInDas: useSimples && f ? f.irpjInDas * dasScale : 0,
         costs, fixedCosts, variableCosts: costs - fixedCosts, items, profit: revenue - tax - payroll - costs,
@@ -224,12 +226,12 @@
           <div>
             <h3 class="panel-title">Resultado da empresa — ${esc(KDP.formatMonthLabel(sel.month))}</h3>
             <p class="panel-subtitle">${simples
-              ? 'Royalties líquidos do mês (após a retenção dos EUA) − DAS estimado sobre a receita bruta − pró-labore bruto − despesas = lucro que pode virar distribuição.'
+              ? `${exp.fiscal && exp.fiscal.regime === 'caixa' ? 'Pagamento da Amazon que caiu na conta no mês (royalties de 2 meses antes)' : 'Royalties líquidos do mês (após a retenção dos EUA)'} − DAS − pró-labore bruto − despesas = lucro que pode virar distribuição.`
               : `Royalties do mês − imposto (${taxPct}% sobre a ${baseLabel}) − despesas da empresa`}</p>
           </div>
         </div>
         <div class="mini-stats ${simples ? 'fiscal-stats' : ''}">
-          <div class="mini-stat"><small>Receita líquida KDP</small><strong class="tabular">${money(sel.revenue)}</strong></div>
+          <div class="mini-stat"><small>${exp.fiscal && exp.fiscal.regime === 'caixa' ? 'Recebido da Amazon' + (sel.srcMonth ? ' (royalties de ' + esc(KDP.formatMonthLabel(sel.srcMonth)) + ')' : '') : 'Receita líquida KDP'}</small><strong class="tabular">${money(sel.revenue)}</strong></div>
           <div class="mini-stat"><small>${taxLabel}</small><strong class="tabular" style="color:var(--danger)">-${money(sel.tax)}</strong></div>
           ${simples ? `<div class="mini-stat"><small>Pró-labore bruto${sel.cpp ? ' + CPP' : ''}</small><strong class="tabular" style="color:var(--danger)">-${money(sel.payroll)}</strong>
             <div class="curr-tags">você recebe ${money(sel.prolaboreNet || 0)} · INSS/IRRF retidos ${money(sel.prolaboreWithheld || 0)}</div></div>` : ''}
@@ -342,7 +344,7 @@
             <tbody>
               ${pnl.rows.slice().reverse().map((r) => `
                 <tr${r.month === sel.month ? ' class="row-current"' : ''}>
-                  <td><strong>${esc(KDP.formatMonthLabel(r.month))}</strong>${r.hasData ? '' : ' <span class="curr-tags">sem royalties guardados</span>'}</td>
+                  <td><strong>${esc(KDP.formatMonthLabel(r.month))}</strong>${r.future ? ' <span class="curr-tags">a receber</span>' : ''}${r.hasData ? '' : ' <span class="curr-tags">sem royalties guardados</span>'}${r.srcMonth && exp.fiscal && exp.fiscal.regime === 'caixa' ? `<div class="curr-tags">pagamento dos royalties de ${esc(KDP.formatMonthLabel(r.srcMonth))}${r.received ? ' (valor real)' : ''}</div>` : ''}</td>
                   <td class="num tabular">${money(r.revenue)}</td>
                   <td class="num tabular" style="color:var(--danger)">${r.tax > 0 ? '-' + money(r.tax) : '—'}</td>
                   ${simples ? `<td class="num tabular" style="color:var(--danger)">${r.payroll > 0 ? '-' + money(r.payroll) : '—'}</td>` : ''}

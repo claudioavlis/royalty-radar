@@ -149,7 +149,10 @@
       enabled: true,
       startMonth: '2026-12',
       mode: 'fatorR',          // legado (antes dos CNAEs)
-      regime: 'competencia',   // competencia | caixa (receita entra 2 meses depois)
+      v: 2,
+      regime: 'caixa',         // caixa: o que a Amazon paga no fim do mês M (royalties de M−2) conta em M | competencia
+      revenueBase: 'gross',    // base do Simples: 'gross' (royalties antes da retenção dos EUA) | 'received' (valor que caiu na conta)
+      received: {},            // valor recebido de fato na conta PJ por mês (sobrepõe a estimativa)
       target: 0.30,            // folga sobre os 28%
       exportShare: 0,          // fração da receita tratada como exportação (0–1)
       minWage: 1621,
@@ -213,7 +216,11 @@
       enabled: r.enabled !== false,
       startMonth: /^\d{4}-\d{2}$/.test(r.startMonth) ? r.startMonth : d.startMonth,
       mode: ['fatorR', 'III', 'V'].includes(r.mode) ? r.mode : d.mode,
-      regime: r.regime === 'caixa' ? 'caixa' : 'competencia',
+      v: 2,
+      // v2: a contabilidade conta o recebido no mês do recebimento → caixa passa a ser o padrão
+      regime: r.v === 2 ? (r.regime === 'competencia' ? 'competencia' : 'caixa') : 'caixa',
+      revenueBase: r.revenueBase === 'received' ? 'received' : 'gross',
+      received: cleanMonthMap(r.received),
       target: num(r.target, d.target, 0.28, 0.6),
       exportShare: num(r.exportShare, d.exportShare, 0, 1),
       minWage: num(r.minWage, d.minWage, 0, 100000),
@@ -231,6 +238,10 @@
     };
   };
 
+  function todayMonth() {
+    const n = new Date();
+    return `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, '0')}`;
+  }
   function monthIndex(ym) {
     const [y, m] = String(ym).split('-').map(Number);
     return y * 12 + (m - 1);
@@ -327,7 +338,7 @@
           v = (v / h.activeDays) * h.totalDaysInMonth; projected = true;
         }
       }
-      out[h.month] = { gross: v, projected, net: h.totalBrl || 0 };
+      out[h.month] = { gross: v, projected, net: h.totalBrl || 0, grossRealized: h.grossBrl || 0 };
     }
     return out;
   }
@@ -348,11 +359,25 @@
     const lastIdx = Math.max(...dataIdx) + shift;
     if (lastIdx < startIdx) return { cfg, cnaes, needsFatorR, rows: [] };
 
+    // Receita do mês i. Em caixa, é o pagamento da Amazon no fim do mês i (royalties de i−2):
+    // o que cai na conta PJ a partir da abertura conta para a empresa, mesmo que a venda seja anterior.
     const revenueAt = (i) => {
       const src = i - shift;
-      if (src < startIdx) return { gross: 0, projected: false, missing: false };
-      const x = g[monthFromIndex(src)];
-      return x ? { gross: x.gross, projected: x.projected, missing: false } : { gross: 0, projected: false, missing: true };
+      const srcMonth = monthFromIndex(src);
+      if (!shift && src < startIdx) return { gross: 0, net: 0, base: 0, projected: false, missing: false, srcMonth, receivedSet: false };
+      const x = g[srcMonth];
+      const recMonth = monthFromIndex(i);
+      const receivedSet = Object.prototype.hasOwnProperty.call(cfg.received, recMonth);
+      let gross = x ? x.gross : 0;
+      let net = x ? x.net : 0;
+      if (x && x.projected && x.grossRealized > 0) net = x.net * (x.gross / x.grossRealized);
+      if (receivedSet) {
+        const ratio = x && net > 0 ? gross / net : 1; // bruto ÷ líquido do mês de origem (retenção EUA)
+        net = cfg.received[recMonth];
+        gross = net * ratio;
+      }
+      const base = cfg.revenueBase === 'received' ? net : gross;
+      return { gross, net, base, projected: !!(x && x.projected) && !receivedSet, missing: !x && !receivedSet, srcMonth, receivedSet };
     };
 
     const usesFatorRTarget = cfg.prolaboreMode === 'fatorR' || (cfg.prolaboreMode === 'auto' && needsFatorR);
@@ -364,7 +389,7 @@
       const k = i - startIdx; // meses desde o início da empresa
       const month = monthFromIndex(i);
       const rev = revenueAt(i);
-      const Rm = rev.gross;
+      const Rm = rev.base;
 
       // Pró-labore que mantém a folha dos últimos 12 meses (incluindo este) em `x` da receita
       const winR = sum(R, k - 11, k - 1) + Rm;
@@ -419,7 +444,8 @@
 
       const rate0 = KDP.simplesRate('III', rbt12, 0);
       rows.push({
-        month, k, revenue: Rm, projected: rev.projected, missing: rev.missing,
+        month, k, revenue: Rm, grossRev: rev.gross, netRev: rev.net, srcMonth: rev.srcMonth, receivedSet: rev.receivedSet,
+        future: i > monthIndex(todayMonth()), projected: rev.projected, missing: rev.missing,
         rbt12, fatorR: ratio, needsFatorR, use2027, window, ruleNote,
         parts: d.parts, annexes: d.annexes, annex: d.annexes.join(' + '), band: d.band, rate: d.rate,
         das: d.das, irpjInDas: d.irpj,
@@ -490,8 +516,10 @@
 
     const cards = sel ? `
       <div class="mini-stats fiscal-stats">
-        <div class="mini-stat"><small>Receita bruta (base do Simples)${sel.projected ? ' · projeção' : ''}</small><strong class="tabular">${money(sel.revenue)}</strong>
-          <div class="curr-tags">${cfg.regime === 'caixa' ? 'royalties de ' + esc(KDP.formatMonthLabel(monthFromIndex(monthIndex(sel.month) - 2))) + ', recebidos neste mês' : 'royalties gerados no mês'}</div></div>
+        <div class="mini-stat"><small>${cfg.revenueBase === 'received' ? 'Valor recebido' : 'Receita bruta'} (base do Simples)${sel.projected ? ' · projeção' : ''}</small><strong class="tabular">${money(sel.revenue)}</strong>
+          <div class="curr-tags">${cfg.regime === 'caixa'
+            ? `royalties de ${esc(KDP.formatMonthLabel(sel.srcMonth))}, ${sel.receivedSet ? 'recebidos' : sel.future ? 'a receber' : 'pagos'} no fim do mês${sel.receivedSet ? ` · ${money(sel.netRev)} na conta` : ` · ~${money(sel.netRev)} na conta`}`
+            : 'royalties gerados no mês'}</div></div>
         <div class="mini-stat"><small>Alíquota efetiva · Anexo ${esc(sel.annex)}</small><strong class="tabular">${pct(sel.rate, 2)}</strong>
           <div class="curr-tags">faixa ${sel.band} · RBT12 ${sel.rbt12 == null ? '1ª faixa' : money(sel.rbt12)}</div></div>
         <div class="mini-stat"><small>DAS estimado</small><strong class="tabular" style="color:var(--danger)">-${money(sel.das)}</strong>
@@ -552,11 +580,16 @@
           ${cfg.prolaboreMode === 'fixed' ? `<label class="exp-field"><span>Valor fixo (R$)</span><input class="input tabular" id="fsPlFixed" inputmode="decimal" value="${dec(cfg.prolaboreFixed)}" /></label>` : ''}
           ${cfg.prolaboreMode === 'fatorR' || (cfg.prolaboreMode === 'auto' && fiscal.needsFatorR) ? `<label class="exp-field"><span>Meta da folha (%)</span><input class="input tabular" id="fsTarget" inputmode="decimal" value="${dec(cfg.target * 100)}" /></label>` : ''}
           <label class="exp-field"><span>Dependentes no IR</span><input class="input tabular" id="fsDeps" inputmode="numeric" value="${cfg.dependents}" /></label>
-          <label class="exp-field"><span>Royalties da empresa desde</span><input type="month" class="input" id="fsStart" value="${esc(cfg.startMonth)}" /></label>
+          <label class="exp-field"><span>Empresa desde (1º mês de DAS)</span><input type="month" class="input" id="fsStart" value="${esc(cfg.startMonth)}" /></label>
           <label class="exp-field"><span>Regime</span>
             <select class="select" id="fsRegime">
+              <option value="caixa" ${cfg.regime === 'caixa' ? 'selected' : ''}>Caixa: conta no mês em que a Amazon paga</option>
               <option value="competencia" ${cfg.regime === 'competencia' ? 'selected' : ''}>Competência (mês da venda)</option>
-              <option value="caixa" ${cfg.regime === 'caixa' ? 'selected' : ''}>Caixa (mês do pagamento, +2)</option>
+            </select></label>
+          <label class="exp-field"><span>Base do Simples</span>
+            <select class="select" id="fsBase">
+              <option value="gross" ${cfg.revenueBase === 'gross' ? 'selected' : ''}>Royalties brutos (antes dos 30% dos EUA)</option>
+              <option value="received" ${cfg.revenueBase === 'received' ? 'selected' : ''}>Valor que caiu na conta</option>
             </select></label>
           <label class="exp-field"><span>Exportação (% da receita)</span><input class="input tabular" id="fsExport" inputmode="decimal" value="${dec(cfg.exportShare * 100)}" /></label>
           <label class="exp-field"><span>Salário mínimo (R$)</span><input class="input tabular" id="fsMinWage" inputmode="decimal" value="${dec(cfg.minWage)}" /></label>
@@ -567,14 +600,15 @@
         <div class="table-wrap">
           <table class="fiscal-table">
             <thead><tr>
-              <th>Mês</th><th class="num">Receita bruta</th><th class="num">RBT12</th>${fiscal.needsFatorR ? '<th class="num">Fator R</th>' : ''}<th>Anexo</th>
+              <th>Mês</th>${cfg.regime === 'caixa' ? '<th class="num">Recebido na conta</th>' : ''}<th class="num">${cfg.revenueBase === 'received' ? 'Base (recebido)' : 'Receita bruta'}</th><th class="num">RBT12</th>${fiscal.needsFatorR ? '<th class="num">Fator R</th>' : ''}<th>Anexo</th>
               <th class="num">Alíquota</th><th class="num">DAS</th><th class="num">Pró-labore sugerido</th><th class="num">Pró-labore pago</th>
               <th class="num">INSS</th><th class="num">IRRF</th><th class="num">Líquido p/ você</th><th class="num">Carga total</th>${fiscal.needsFatorR ? '<th class="num">Economia vs mínimo</th>' : ''}
             </tr></thead>
             <tbody>
               ${rows.slice().reverse().map((r) => `
                 <tr${sel && r.month === sel.month ? ' class="row-current"' : ''}>
-                  <td><strong>${esc(KDP.formatMonthLabel(r.month))}</strong>${r.projected ? ' <span class="curr-tags">projeção</span>' : ''}${r.missing ? ' <span class="curr-tags">sem dados</span>' : ''}<div class="curr-tags rule-note">${esc(r.ruleNote)}</div></td>
+                  <td><strong>${esc(KDP.formatMonthLabel(r.month))}</strong>${r.future ? ' <span class="curr-tags">a receber</span>' : ''}${r.projected ? ' <span class="curr-tags">projeção</span>' : ''}${r.missing ? ' <span class="curr-tags">sem dados</span>' : ''}${cfg.regime === 'caixa' ? `<div class="curr-tags rule-note">royalties de ${esc(KDP.formatMonthLabel(r.srcMonth))}</div>` : ''}<div class="curr-tags rule-note">${esc(r.ruleNote)}</div></td>
+                  ${cfg.regime === 'caixa' ? `<td class="num"><input class="input input-sm tabular fs-paid" data-fs-rec="${r.month}" inputmode="decimal" value="${r.receivedSet ? dec(r.netRev) : ''}" placeholder="${dec(r.netRev)}" aria-label="Valor recebido em ${esc(KDP.formatMonthLabel(r.month))}" /></td>` : ''}
                   <td class="num tabular">${money(r.revenue)}</td>
                   <td class="num tabular">${r.rbt12 == null ? '1ª faixa' : money(r.rbt12)}</td>
                   ${fiscal.needsFatorR ? `<td class="num tabular ${r.fatorR != null && r.fatorR < 0.28 ? 'neg' : ''}">${pct(r.fatorR)}</td>` : ''}
@@ -592,14 +626,15 @@
             </tbody>
           </table>
         </div>
-        <p class="exp-hint block">“Pró-labore pago”: deixe vazio para usar o sugerido. Lance o valor real quando pagar; os meses seguintes se ajustam a ele.
+        <p class="exp-hint block">${cfg.regime === 'caixa' ? '“Recebido na conta”: lance o valor que a Amazon depositou na Cora no fim do mês (o campo mostra a estimativa líquida, depois da retenção dos EUA). O mês do depósito é o mês do imposto. ' : ''}“Pró-labore pago”: deixe vazio para usar o sugerido. Lance o valor real quando pagar; os meses seguintes se ajustam a ele.
           ${fiscal.needsFatorR ? `A sugestão mantém a folha dos últimos 12 meses em ${pct(cfg.target, 0)} da receita bruta (folga sobre os 28%), nunca abaixo do salário mínimo.` : 'Sem CNAE de Fator R com receita, a sugestão é o salário mínimo (o pró-labore não muda o anexo).'}
           ${cfg.rules2027 ? 'Pela regra de 2027, o pró-labore de um mês só entra no Fator R dois meses depois.' : ''}</p>
 
         <details class="fiscal-details">
           <summary>Como a conta é feita e o que confirmar com a ${esc(cfg.company.accountant || 'contabilidade')}</summary>
           <ul>
-            <li><strong>Base: faturado (receita bruta).</strong> O Simples incide sobre os royalties inteiros convertidos em reais, <em>antes</em> dos 30% retidos nos EUA. A retenção é custo da empresa e não reduz a base.</li>
+            <li><strong>Regime de caixa.</strong> A Amazon paga no fim de cada mês os royalties de dois meses antes (ex.: outubro cai em 29/12). Pela contabilidade, o que cai na conta conta para o mês do depósito: o DAS de dezembro é sobre o pagamento de outubro e vence em 20/01.</li>
+            <li><strong>Bruto ou recebido?</strong> O depósito já vem sem os 30% retidos nos EUA. A lei manda tributar a receita bruta (os royalties inteiros); a retenção é imposto pago lá fora. Por padrão o app usa o bruto (estimado a partir do depósito). Se a contabilidade declarar só o valor que caiu na conta, mude “Base do Simples” para “Valor que caiu na conta”.</li>
             <li><strong>CNAE decide o anexo.</strong> CNAEs de anexo fixo (ex.: 7319-0/99, 7319-0/02, 5911-1/99) pagam a tabela do Anexo III direto, sem Fator R. CNAEs intelectuais (ex.: 9002-7/01, 5811-5/00, 7490-1/04) dependem do Fator R: folha de 12 meses ÷ receita de 12 meses ≥ 28% → Anexo III; abaixo → Anexo V (começa em 15,5%). A faixa sai sempre do RBT12 total da empresa.</li>
             <li><strong>Janelas</strong>: até 12/2026, 12 meses anteriores (1º mês: mês × 12). A partir de 01/2027, de M−13 a M−2; nos 2 primeiros meses de atividade, 1ª faixa e Fator R de 28%.</li>
             <li><strong>INSS</strong>: 11% do pró-labore, retido de você e recolhido pela empresa, até o teto (${money(cfg.inssCeiling)}). A parte patronal (CPP) já está dentro do DAS nos Anexos III e V; só no Anexo IV ela é paga à parte (20%).</li>
@@ -624,6 +659,18 @@
     root.querySelector('#fsStart').addEventListener('change', (e) => { if (/^\d{4}-\d{2}$/.test(e.target.value)) commit({ startMonth: e.target.value }); });
     root.querySelector('#fsPlMode').addEventListener('change', (e) => commit({ prolaboreMode: e.target.value }));
     root.querySelector('#fsRegime').addEventListener('change', (e) => commit({ regime: e.target.value }));
+    root.querySelector('#fsBase').addEventListener('change', (e) => commit({ revenueBase: e.target.value }));
+    root.querySelectorAll('[data-fs-rec]').forEach((el) => el.addEventListener('change', () => {
+      const received = Object.assign({}, cfg.received);
+      const raw = el.value.trim();
+      if (!raw) delete received[el.dataset.fsRec];
+      else {
+        const v = KDP.parseLocaleNumber(raw);
+        if (!Number.isFinite(v) || v < 0) { el.value = ''; return; }
+        received[el.dataset.fsRec] = Math.round(v * 100) / 100;
+      }
+      commit({ received });
+    }));
     root.querySelector('#fsRules2027').addEventListener('change', (e) => commit({ rules2027: e.target.checked }));
     numInput('#fsTarget', 'target', 100, 28, 60);
     numInput('#fsPlFixed', 'prolaboreFixed', 1, 0, 1000000);
